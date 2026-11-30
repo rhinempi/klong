@@ -112,9 +112,29 @@ ends, but those mapping windows do not replace the full graph inputs. To
 switch an earlier anchored run to the standard workflow, start in a fresh
 output directory and omit the end-anchor and `--anchor-*` options.
 
-`--flanking-end-anchors` makes flanking extend or join saved contigs rather than
-reassemble their full lengths. For example, to preserve the k31 reduction
-assembly while trying extension at k21:
+`--extension-k-list` runs the cut-out workflow as a separate phase between
+reduction and flanking. For example:
+
+```sh
+megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
+  --reduction-k-list 51 --extension-k-list 21,31,41 \
+  --flanking-k-list 31,41,61,81,101,121,141 \
+  --flanking-consensus-only --keep-tmp-files
+```
+
+The extension rounds use separate 290 nt ends for long contigs and whole
+contigs of 580 nt or less. The first flanking k pools the full reduction
+seed and all extension assemblies. Each subsequent flanking k uses the
+preceding flanking assembly in full. Each transition builds fresh consensus
+from its full source assembly or pool. The k lists can overlap or restart at
+a smaller k; extension has separate `intermediate_contigs/extension/` and
+`tmp/extension/` directories. The flag does not require
+`--flanking-end-anchors` and cannot be combined with
+`--flanking-stitched-anchors`.
+
+Without a separate extension list, `--flanking-end-anchors` uses separate
+ends in the intermediate flanking graphs, then reintroduces the complete
+contigs for the second-to-last graph:
 
 ```sh
 megahit -1 R1.fq.gz -2 R2.fq.gz -o anchored \
@@ -122,7 +142,29 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o anchored \
   --flanking-consensus-only --keep-tmp-files
 ```
 
-Each flanking end anchor is 290 nt. Contigs longer than 580 nt supply one
+Before the last two flanking graphs, MEGAHIT first builds consensus from the
+preceding assembly and writes only consensus to `kN.local.fa`. The
+`kN.end-contigs.fa` backbone contains the first and last 290 nt of each contig
+longer than 580 nt as separate FASTA records, and all contigs of 580 nt or
+less. There is no artificial join.
+The unsplit long contigs are saved in `kN.cut-out.contigs.fa` alongside
+their source assembly. Each FASTA passed to SdBG has a matching `.info` file.
+
+For the second-to-last flanking graph, MEGAHIT pools the full contigs from
+all preceding flanking assemblies and the reduction assembly that seeded
+flanking, if present. The pool, including short contigs, goes into
+`kN.last-assembly.contigs.fa`, where `N` is the second-to-last flanking k.
+Reads are mapped to its ends to produce `kN.last-assembly.local.fa`. The last
+graph uses the complete assembly output from kN, not the pool, plus fresh
+consensus from that output in `kN.local.fa`. With only one flanking k, the
+sole round uses the complete seed assembly if there is one.
+
+There is no post-assembly anchor matcher. If iterative read edges are
+enabled, each transition indexes its own backbone. `--no-local` skips
+consensus without changing the backbone.
+
+`--flanking-stitched-anchors` selects the previous matching workflow instead.
+Each stitched-mode flanking end anchor is 290 nt. Contigs longer than 580 nt supply one
 stitched record with the first and last 290 nt. Contigs at or below 580 nt
 supply their full sequence to the same SdBG and can extend through consensus
 edges. Circular contigs are retained unchanged. Reads are still
@@ -149,7 +191,7 @@ strands before the restored FASTA is written in source order.
 Repetitive anchors may be hard to recover intact at low k, so this mode can
 preserve contiguity at the cost of accepting fewer extensions.
 
-Add `--anchor-max-mismatches 0` to either anchor mode to report approximate
+Add `--anchor-max-mismatches 0` to stitched flanking or reduction anchors to report approximate
 matches without changing restoration. Overlapping 12-base seeds find
 candidates on both strands; packed comparisons count substitutions over the
 ungapped overlap. `kN.anchor-matches.tsv` is written next to the restored
@@ -166,7 +208,7 @@ placement within that substitution limit, provided both outer k-mers match
 exactly. Partial hits never trigger restoration, and the original contig
 sequence is always inserted unchanged.
 
-For a gapped alternative, use `--flanking-end-anchors --anchor-min-identity 30`
+For a gapped alternative, use `--flanking-stitched-anchors --anchor-min-identity 30`
 with graph threading off. Exact matches still win at 100%. Otherwise, the
 bundled Edlib aligner aligns the whole anchor, on both strands, to a substring
 of each eligible raw unitig. The best edit-distance alignment from each search
@@ -219,19 +261,19 @@ assembly are unchanged. Each smaller k's SdBG uses the preceding larger-k
 contig anchors and the target k's `reduced_edges`, without consensus or
 iterative read edges. Anchor length is at least 100 nt and covers the maximum
 of both configured k lists. Unitigs with no anchor match stay in the raw graph
-assembly and are not exported or carried into the next round. Use both
-end-anchor flags to preserve the original sequences
-through both phases; ordinary flanking rebuilds its graph from whole contigs.
+assembly and are not exported or carried into the next round. This flag
+can be used independently of either flanking mode.
 Reduction anchors and raw unitigs are kept under `tmp/kN/assembly_graph/`
 when using `--keep-tmp-files`.
 
-`--flanking-consensus-only` skips read-derived iterative `.edges.*` generation
-throughout the flanking pass. Each new SdBG instead uses retained contigs,
-bubble/additional contig sequences, and consensus `.local.fa` sequences. Stale
+Consensus-only is the default. It skips read-derived iterative `.edges.*`
+generation throughout extension and flanking. In standard flanking, each new SdBG instead uses
+retained contigs, bubble/additional contig sequences, and consensus `.local.fa` sequences. Stale
 iterative edge files are ignored. Retained contigs can carry an iteration forward
 even without new consensus extensions. Reduction and the initial seeding graph
-are unchanged. The option is off by default and saved for native resume; use a
-fresh output directory to change an existing run's mode. Consensus uses both
+are unchanged. Use `--flanking-read-edges` to enable iterative read edges, or
+`--flanking-consensus-only` to explicitly select the default. Native resume
+preserves the saved mode; use a fresh output directory to change it. Consensus uses both
 merged and unmerged FLASH exports. Without paired libraries, with
 `--no-merge-pairs`, or with `--no-local`, this mode can only rebuild from retained
 contig sequences.

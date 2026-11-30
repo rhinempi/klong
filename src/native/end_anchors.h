@@ -3,12 +3,17 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 namespace native {
 void write_end_anchors(const std::string &source, const std::string &output,
                        size_t end_length);
 void write_outward_consensus(const std::string &source, const std::string &output,
                              size_t end_length);
+size_t write_flanking_cut_out(const std::string &source, const std::string &backbone,
+                             const std::string &archive, size_t end_length);
+size_t combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,
+                                  const std::string &output);
 
 struct AnchorRestoreStats {
   size_t contigs{0}, joined{0}, extended{0}, bases_added{0};

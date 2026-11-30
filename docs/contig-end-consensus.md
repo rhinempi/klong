@@ -18,9 +18,25 @@ At the handoff and every subsequent flanking transition, the consensus stage run
 3. Build outward consensus extensions in native C++.
 4. Publish extended records as `intermediate_contigs/k21.local.fa` and its info file.
 5. At the handoff, build the flanking seed graph from the smallest reduction k's sequences. Thereafter,
-   extract iterative edges and build the next SdBG with the new local-contig
-   input, following the configured flanking list through k141. With
-   `--flanking-consensus-only`, no read-derived iterative edges are added.
+   build the next SdBG with the previous assembly and the new local-contig
+   input, following the configured flanking list. Iterative read edges are
+   off by default; `--flanking-read-edges` enables them.
+
+Reduction contigs seed only the first flanking graph. Later graphs use the
+previous flanking assembly and consensus generated from it, even when the
+next flanking k equals a reduction k.
+
+With `--flanking-end-anchors`, rounds before the last two use separate 290 nt
+end fragments and full contigs of 580 nt or less as the backbone. The
+second-to-last round pools the preceding full assemblies as its backbone,
+and the final round uses only the assembly produced by the second-to-last
+round as its backbone. Each of the last two rounds maps reads to its own
+backbone's ends and uses only the resulting consensus as `.local.fa`.
+
+With `--extension-k-list`, the cut-out rounds run separately before
+flanking. The first flanking round uses the pool of full assemblies from
+extension and its reduction seed; later flanking rounds use the preceding
+flanking assembly in full. Each round's `.local.fa` is still consensus-only.
 
 The handoff uses the paths shown above. The second pass uses
 `intermediate_contigs/flanking/kN.*` and `tmp/flanking/kN/` to avoid overwriting

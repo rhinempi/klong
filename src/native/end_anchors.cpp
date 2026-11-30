@@ -587,6 +587,54 @@ void write_outward_consensus(const std::string &source, const std::string &outpu
   out.finish();
 }
 
+size_t write_flanking_cut_out(const std::string &source, const std::string &backbone,
+                             const std::string &archive, size_t end_length) {
+  FastaOutput graph(backbone), saved(archive);
+  size_t archived = 0;
+  read_fasta(source, [&](const std::string &header, const std::string &seq) {
+    if (seq.size() <= 2 * end_length) {
+      graph.write(header, seq);
+      return;
+    }
+    saved.write(header, seq);
+    ++archived;
+    const auto name = header.substr(0, header.find_first_of(" \t"));
+    const auto metadata = " flag=0 multi=" + field(header, "multi=") + " len=" + std::to_string(end_length);
+    graph.write(name + "|cut_start" + metadata, seq.substr(0, end_length));
+    graph.write(name + "|cut_end" + metadata, seq.substr(seq.size() - end_length));
+  });
+  graph.finish();
+  saved.finish();
+  return archived;
+}
+
+size_t combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,
+                                  const std::string &output) {
+  FastaOutput combined(output);
+  size_t total = 0;
+  read_fasta(latest, [&](const std::string &header, const std::string &seq) {
+    combined.write(header, seq);
+    ++total;
+  });
+  for (size_t i = 0; i < earlier.size(); ++i) {
+    const auto prefix = ">prior_" + std::to_string(i + 1) + "|";
+    read_fasta(earlier[i], [&](const std::string &header, const std::string &seq) {
+      auto renamed = prefix + header.substr(1);
+      // Earlier loops were spelled at different k values. Do not extend them
+      // using the most recent assembly's k; carry their saved sequence as-is.
+      const auto flag = renamed.find(" flag=");
+      if (flag != std::string::npos) {
+        unsigned value = renamed[flag + 6] - '0';
+        renamed[flag + 6] = '0' + (value & ~contig_flag::kLoop);
+      }
+      combined.write(renamed, seq);
+      ++total;
+    });
+  }
+  combined.finish();
+  return total;
+}
+
 AnchorRestoreStats restore_end_anchors(const std::string &source, const std::string &unitigs,
                                        const std::string &output, size_t end_length, size_t k, int threads,
                                        int max_mismatches, const std::string &report,

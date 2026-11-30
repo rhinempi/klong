@@ -192,7 +192,7 @@ int main_seq2sdbg(int argc, char **argv) {
     desc.Parse(argc, argv);
 
     if (opt.input_prefix.empty() && opt.contig.empty() &&
-        opt.addi_contig.empty()) {
+        opt.addi_contig.empty() && opt.local_contig.empty()) {
       throw std::logic_error("No input files!");
     }
 
@@ -209,9 +209,9 @@ int main_seq2sdbg(int argc, char **argv) {
     }
   } catch (std::exception &e) {
     std::cerr << e.what() << std::endl;
-    std::cerr << "Usage: sdbg_builder seq2sdbg -k kmer_size --contig "
-                 "contigs.fa [--addi_contig "
-                 "add.fa] [--input_prefix input] -o out"
+    std::cerr << "Usage: sdbg_builder seq2sdbg -k kmer_size -o out "
+                 "[--contig contigs.fa] [--addi_contig add.fa] "
+                 "[--local_contig local.fa] [--input_prefix input]"
               << std::endl;
     std::cerr << "Options:" << std::endl;
     std::cerr << desc << std::endl;

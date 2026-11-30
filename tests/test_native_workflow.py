@@ -101,7 +101,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(options['workflow_driver'], 'native-cpp-v1')
         self.assertEqual(options['merge_dedup'], 'sort')
         self.assertEqual(options['merge_sort_memory'], 128)
-        self.assertFalse(options['flanking_consensus_only'])
+        self.assertTrue(options['flanking_consensus_only'])
         self.assertEqual(collections.Counter(binary_sequences(output / 'tmp/reads.lib.bin')),
                          collections.Counter(self.merged))
         merged = fasta(output / 'tmp/flash/library.0.merged.fa.gz')
@@ -299,8 +299,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(final.read_bytes(), before)
 
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
-        output = self.assemble('consensus only flanking', k_list=None,
-                               extra=['--flanking-consensus-only'])
+        output = self.assemble('consensus only flanking', k_list=None)
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['flanking_consensus_only'])
         def verify_commands():
@@ -330,6 +329,23 @@ class NativeWorkflowTest(unittest.TestCase):
         self.invoke(['--continue', '-o', output])
         self.assertTrue(json.loads((output / 'options.json').read_text())['flanking_consensus_only'])
         verify_commands()
+        self.assertTrue(fasta(output / 'final.contigs.fa'))
+
+    def test_flanking_read_edges_opt_in_and_legacy_resume(self):
+        output = self.assemble('flanking read edges', k_list=None, extra=[
+            '--reduction-k-list', '51', '--flanking-k-list', '21,31', '--flanking-read-edges'])
+        options_path = output / 'options.json'
+        options = json.loads(options_path.read_text())
+        self.assertFalse(options.pop('flanking_consensus_only'))
+        options_path.write_text(json.dumps(options))
+        stage = output / 'tmp/flanking/k31/31.edges.info'
+        self.assertTrue(stage.exists())
+        stage.unlink()
+        (output / 'done').unlink()
+        result = self.invoke(['--continue', '-o', output], check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(stage.exists())
+        self.assertFalse(json.loads(options_path.read_text())['flanking_consensus_only'])
         self.assertTrue(fasta(output / 'final.contigs.fa'))
 
     def test_end_anchors_restore_both_orientations_and_reject_ambiguous_joins(self):
@@ -693,7 +709,7 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertEqual(hit['identity_pct'], '35' if threshold == 30 else '.')
 
     def test_gapped_anchor_option_writes_flanking_alignment_report(self):
-        output = self.assemble('gapped flanking', extra=['--flanking-end-anchors', '--anchor-min-identity', '30'],
+        output = self.assemble('gapped flanking', extra=['--flanking-stitched-anchors', '--anchor-min-identity', '30'],
                                k_list='21,39')
         self.assertEqual(json.loads((output / 'options.json').read_text())['anchor_min_identity'], 30)
         report = output / 'intermediate_contigs/flanking/k21.anchor-alignments.tsv'
@@ -704,14 +720,14 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_end_anchor_flanking_preserves_original_contigs_and_uses_configured_edges(self):
         for consensus_only in (False, True):
             extra = ['--reduction-k-list', '31,41,51', '--flanking-k-list', '21,31,51,91,131,141',
-                     '--flanking-end-anchors']
+                     '--flanking-stitched-anchors']
             if consensus_only:
                 extra += ['--flanking-consensus-only', '--anchor-max-mismatches', '0', '--anchor-graph-thread']
             else:
-                extra += ['--anchor-graph-report']
+                extra += ['--anchor-graph-report', '--flanking-read-edges']
             output = self.assemble('end anchors ' + str(consensus_only), extra=extra, k_list=None)
             options = json.loads((output / 'options.json').read_text())
-            self.assertTrue(options['flanking_end_anchors'])
+            self.assertTrue(options['flanking_stitched_anchors'])
             self.assertEqual(options['anchor_max_mismatches'], 0 if consensus_only else -1)
             self.assertEqual(options['anchor_graph_thread'], consensus_only)
             original = fasta(output / 'intermediate_contigs/k31.contigs.fa')
@@ -761,13 +777,120 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertTrue(graph_report.exists())
             self.assertEqual(threaded.exists(), consensus_only)
 
+    def test_flanking_cut_outs_pool_at_penultimate_k_then_use_its_assembly(self):
+        for consensus_only in (False, True):
+            with self.subTest(consensus_only=consensus_only):
+                extra = ['--reduction-k-list', '51', '--flanking-k-list', '21,31,51,71', '--flanking-end-anchors']
+                if not consensus_only:
+                    extra.append('--flanking-read-edges')
+                output = self.assemble(f'cut out flanking {consensus_only}', extra=extra, k_list=None)
+                reduction = output / 'intermediate_contigs/k51'
+                flanking = output / 'intermediate_contigs/flanking'
+                archive_paths, backbone_paths, local_paths, earlier = [], [], [], []
+                for prefix, reference_dir in ((reduction, 'tmp/k51'), (flanking / 'k21', 'tmp/flanking/k21')):
+                    source = fasta(prefix.with_suffix('.contigs.fa'))
+                    earlier.append(source)
+                    archive_path = prefix.with_suffix('.cut-out.contigs.fa')
+                    archive_paths.append(archive_path)
+                    archive = fasta(archive_path)
+                    self.assertEqual(archive, {h: s for h, s in source.items() if len(s) > 580})
+
+                    backbone_path = prefix.with_suffix('.end-contigs.fa')
+                    backbone_paths.append(backbone_path)
+                    backbone = fasta(backbone_path)
+                    local_path = prefix.with_suffix('.local.fa')
+                    local_paths.append(local_path)
+                    local = fasta(local_path)
+                    consensus = output / reference_dir / f'{prefix.name}.contig_ends.extended.fa'
+                    self.assertEqual(local_path.read_bytes(), consensus.read_bytes())
+                    self.assertEqual(Path(str(local_path) + '.info').read_bytes(),
+                                     Path(str(consensus) + '.info').read_bytes())
+                    expected = [s for s in source.values() if len(s) <= 580]
+                    expected += [end for s in archive.values() for end in (s[:290], s[-290:])]
+                    self.assertCountEqual(backbone.values(), expected)
+                    self.assertEqual(len({h.split()[0] for h in backbone}), len(backbone))
+                    for path, records in ((archive_path, archive), (backbone_path, backbone), (local_path, local)):
+                        self.assertEqual(Path(str(path) + '.info').read_text(),
+                                         f'{len(records)} {sum(map(len, records.values()))}\n')
+                self.assertTrue(fasta(archive_paths[0]))
+                self.assertTrue(any(len(s) <= 580 for s in earlier[1].values()))
+
+                latest = fasta(flanking / 'k31.contigs.fa')
+                combined_path = flanking / 'k51.last-assembly.contigs.fa'
+                combined = fasta(combined_path)
+                expected = {h.split()[0]: s for h, s in latest.items()}
+                for index, source in enumerate(earlier, 1):
+                    expected.update({f'>prior_{index}|{h[1:].split()[0]}': s for h, s in source.items()})
+                self.assertEqual({h.split()[0]: s for h, s in combined.items()}, expected)
+
+                penultimate = flanking / 'k51.contigs.fa'
+                pooled_local = flanking / 'k51.last-assembly.local.fa'
+                final_local = flanking / 'k51.local.fa'
+                pooled_ends = output / 'tmp/flanking/k51/k51.contig_ends.fa'
+                final_ends = output / 'tmp/flanking/k71/k71.contig_ends.fa'
+                for records, ends_path, local_path in (
+                        (combined, pooled_ends, pooled_local), (fasta(penultimate), final_ends, final_local)):
+                    expected_ends = {}
+                    for header, seq in records.items():
+                        name = header.split()[0]
+                        if len(seq) < 580:
+                            expected_ends[name] = seq
+                        else:
+                            expected_ends.update({name + '|start': seq[:290], name + '|end': seq[-290:]})
+                    self.assertEqual({h.split()[0]: s for h, s in fasta(ends_path).items()}, expected_ends)
+                    self.assertEqual(local_path.read_bytes(), ends_path.with_suffix('.extended.fa').read_bytes())
+                self.assertFalse((flanking / 'k71.last-assembly.contigs.fa').exists())
+
+                log = (output / 'log').read_text()
+                commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                            if 'command ' in line and '["--core"' in line]
+                graphs = [args for args in commands if args[1] == 'seq2sdbg' and
+                          '/tmp/flanking/' in args[args.index('--output_prefix') + 1]]
+                self.assertEqual(len(graphs), 4)
+                backbone_paths += [combined_path, penultimate]
+                local_paths += [pooled_local, final_local]
+                for args, backbone_path, local_path in zip(graphs, backbone_paths, local_paths):
+                    self.assertEqual(args[args.index('--contig') + 1], str(backbone_path))
+                    self.assertEqual(args[args.index('--local_contig') + 1], str(local_path))
+                self.assertEqual(['--input_prefix' in args for args in graphs],
+                                 [False] + [not consensus_only] * 3)
+                iteration_inputs = [args[args.index('-c') + 1] for args in commands if args[1] == 'iterate']
+                self.assertEqual(iteration_inputs, [] if consensus_only else list(map(str, backbone_paths[1:])))
+                for ends_path in (pooled_ends, final_ends):
+                    self.assertTrue(any(args[1] == 'minimap2' and str(ends_path) in args for args in commands))
+                self.assertTrue(fasta(output / 'final.contigs.fa'))
+
+                if consensus_only:
+                    (output / 'done').unlink()
+                    saved = archive_paths[0].read_bytes()
+                    archive_paths[0].unlink()
+                    self.invoke(['--continue', '-o', output])
+                    self.assertEqual(archive_paths[0].read_bytes(), saved)
+                    self.assertEqual(fasta(combined_path), combined)
+
+    def test_flanking_cut_outs_with_one_or_two_k_values(self):
+        for ks in ('21', '21,31'):
+            with self.subTest(ks=ks):
+                output = self.assemble(f'short cut out {ks}', k_list=None, extra=[
+                    '--reduction-k-list', '51', '--flanking-k-list', ks,
+                    '--flanking-end-anchors', '--no-local', '--flanking-consensus-only'])
+                flanking = output / 'intermediate_contigs/flanking'
+                pooled = flanking / 'k21.last-assembly.contigs.fa'
+                self.assertEqual(fasta(pooled), fasta(output / 'intermediate_contigs/k51.contigs.fa'))
+                log = (output / 'log').read_text()
+                graphs = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                          if '["--core","seq2sdbg"' in line and '/tmp/flanking/' in line]
+                expected = [pooled] + ([flanking / 'k21.contigs.fa'] if ',' in ks else [])
+                self.assertEqual([args[args.index('--contig') + 1] for args in graphs], list(map(str, expected)))
+                self.assertTrue(all('--local_contig' not in args for args in graphs))
+
     def test_reduction_end_anchors_restore_contigs_and_seed_either_flanking_mode(self):
         complement = str.maketrans('ACGT', 'TGCA')
         for anchored_flanking in (False, True):
             extra = ['--reduction-k-list', '21,31,41,51', '--flanking-k-list', '21,31',
                      '--reduction-end-anchors', '--anchor-graph-thread']
             if anchored_flanking:
-                extra += ['--flanking-end-anchors', '--flanking-consensus-only']
+                extra += ['--flanking-stitched-anchors', '--flanking-consensus-only']
             output = self.assemble('reduction anchors ' + str(anchored_flanking), extra=extra, k_list=None)
             self.assertTrue(json.loads((output / 'options.json').read_text())['reduction_end_anchors'])
             log = (output / 'log').read_text()
@@ -872,6 +995,140 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertTrue((output / 'tmp/k23/23.edges.info').exists())
         self.assertTrue((output / 'tmp/flanking/k31/31.sdbg_info').exists())
         self.assertFalse((output / 'tmp/k21').exists())
+
+    def test_extension_list_pools_once_then_flanks_with_full_contigs(self):
+        for consensus_only in (False, True):
+            with self.subTest(consensus_only=consensus_only):
+                extra = ['--reduction-k-list', '51', '--extension-k-list', '21,41,61',
+                         '--flanking-k-list', '31,41,61']
+                if not consensus_only:
+                    extra.append('--flanking-read-edges')
+                output = self.assemble(f'separate extension {consensus_only}', extra=extra, k_list=None)
+                options = json.loads((output / 'options.json').read_text())
+                self.assertEqual(options['extension_k_list'], [21, 41, 61])
+                self.assertTrue(options['flanking_end_anchors'])
+
+                intermediate = output / 'intermediate_contigs'
+                extension = intermediate / 'extension'
+                flanking = intermediate / 'flanking'
+                pooled = flanking / 'k31.last-assembly.contigs.fa'
+                sources = [intermediate / 'k51.contigs.fa'] + [extension / f'k{k}.contigs.fa' for k in (21, 41, 61)]
+                self.assertCountEqual(fasta(pooled).values(),
+                                      [seq for source in sources for seq in fasta(source).values()])
+                self.assertEqual(list(flanking.glob('*.last-assembly.contigs.fa')), [pooled])
+                self.assertFalse(list(flanking.glob('*.end-contigs.fa')))
+                self.assertFalse(list(flanking.glob('*.cut-out.contigs.fa')))
+
+                log = (output / 'log').read_text()
+                self.assertIn('Start pooled flanking at k = 31 from extension k = 61', log)
+                commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                            if 'command ' in line and '["--core"' in line]
+                graphs = [args for args in commands if args[1] == 'seq2sdbg' and '--contig' in args]
+                backbones = [intermediate / 'k51.end-contigs.fa', extension / 'k21.end-contigs.fa',
+                             extension / 'k41.end-contigs.fa', pooled, flanking / 'k31.contigs.fa',
+                             flanking / 'k41.contigs.fa']
+                self.assertEqual([args[args.index('--contig') + 1] for args in graphs], list(map(str, backbones)))
+                self.assertEqual([args[args.index('--kmer_from') + 1] for args in graphs],
+                                 ['51', '21', '41', '61', '31', '41'])
+                self.assertEqual(['--input_prefix' in args for args in graphs],
+                                 [False, not consensus_only, not consensus_only] * 2)
+                refs = ['tmp/k51/k51.contig_ends.fa', 'tmp/extension/k21/k21.contig_ends.fa',
+                        'tmp/extension/k41/k41.contig_ends.fa', 'tmp/flanking/k31/k31.contig_ends.fa',
+                        'tmp/flanking/k41/k41.contig_ends.fa', 'tmp/flanking/k61/k61.contig_ends.fa']
+                for graph, reference in zip(graphs, refs):
+                    ends = output / reference
+                    local = Path(graph[graph.index('--local_contig') + 1])
+                    self.assertEqual(local.read_bytes(), ends.with_suffix('.extended.fa').read_bytes())
+                    self.assertTrue(any(args[1] == 'minimap2' and str(ends) in args for args in commands))
+                final_assemblies = [args[args.index('-o') + 1] for args in commands
+                                    if args[1] == 'assemble' and '--is_final_round' in args]
+                self.assertEqual(final_assemblies, [str(flanking / 'k61')])
+
+                state = json.loads((output / 'checkpoints.native.json').read_text())
+                self.assertIn('extension/assemble-k61', state)
+                self.assertIn('flanking/assemble-k61', state)
+                self.assertTrue(fasta(output / 'final.contigs.fa'))
+                if consensus_only:
+                    (output / 'done').unlink()
+                    pooled.unlink()
+                    self.invoke(['--continue', '-o', output])
+                    self.assertTrue((output / 'done').exists())
+                    self.assertIn('Reuse native checkpoint: extension/assemble-k61', (output / 'log').read_text())
+                    self.assertCountEqual(fasta(pooled).values(),
+                                          [seq for source in sources for seq in fasta(source).values()])
+
+    def test_extension_list_can_start_from_reads_without_reduction(self):
+        output = self.assemble('read-seeded extension', k_list='61,81', keep=False, extra=[
+            '--extension-k-list', '21,31', '--flanking-k-list', '31', '--flanking-consensus-only'])
+        log = (output / 'log').read_text()
+        self.assertIn('Reduction k list: []', log)
+        self.assertIn('Extract read-counted (k+1)-mers for k = 21', log)
+        self.assertIn('Start pooled flanking at k = 31 from extension k = 31', log)
+        self.assertTrue((output / 'intermediate_contigs/extension/k31.contigs.fa').exists())
+        self.assertTrue((output / 'intermediate_contigs/flanking/k31.contigs.fa').exists())
+        self.assertTrue((output / 'tmp/extension/k21/k21.contig_ends.fa').exists())
+        self.assertFalse((output / 'tmp/extension/k21/21.sdbg_info').exists())
+        self.assertTrue(fasta(output / 'final.contigs.fa'))
+
+    def test_flanking_uses_consensus_when_reaching_reduction_k(self):
+        for reduction, target, anchored in [('51', 51, False), ('51,71', 61, True)]:
+            with self.subTest(reduction=reduction, target=target, anchored=anchored):
+                extra = ['--reduction-k-list', reduction, '--flanking-k-list', f'21,31,{target},81',
+                         '--flanking-consensus-only']
+                if anchored:
+                    extra.append('--flanking-stitched-anchors')
+                output = self.assemble(f'flanking consensus {target}', k_list=None, extra=extra)
+                donor = output / 'intermediate_contigs/k51.contigs.fa'
+                local = output / 'intermediate_contigs/flanking/k31.local.fa'
+                extended = output / 'tmp/flanking/k31/k31.contig_ends.extended.fa'
+                self.assertTrue(fasta(donor))
+
+                def verify():
+                    self.assertEqual(local.read_bytes(), extended.read_bytes())
+                    self.assertEqual(Path(str(local) + '.info').read_bytes(), Path(str(extended) + '.info').read_bytes())
+                    self.assertNotEqual(local.read_bytes(), donor.read_bytes())
+                    log = (output / 'log').read_text()
+                    self.assertIn(f'Consensus local contigs for k = 31 -> {target}', log)
+                    self.assertIn('Consensus local contigs for k = 21 -> 31', log)
+                    self.assertIn(f'Consensus local contigs for k = {target} -> 81', log)
+
+                    commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                                if 'command ' in line and '["--core"' in line]
+                    graphs = [args for args in commands if args[1] == 'seq2sdbg'
+                              and args[args.index('--output_prefix') + 1] == str(output / f'tmp/flanking/k{target}/{target}')]
+                    self.assertTrue(graphs)
+                    backbone = (f'tmp/flanking/k{target}/{target}.anchors.fa' if anchored else
+                                'intermediate_contigs/flanking/k31.contigs.fa')
+                    local_input = output / f'tmp/flanking/k{target}/{target}.outward.fa' if anchored else local
+                    for args in graphs:
+                        self.assertEqual(args[args.index('--contig') + 1], str(output / backbone))
+                        self.assertEqual(args[args.index('--local_contig') + 1], str(local_input))
+                    return len(graphs)
+
+                graph_builds = verify()
+                if not anchored:
+                    checkpoint = output / 'checkpoints.native.json'
+                    state = json.loads(checkpoint.read_text())
+                    consensus_step = f'flanking/consensus-local-read-support-primary-580-all-flash-v8-k31-k{target}'
+                    old = f'flanking/reduction-local-k51-for-k31-to-k{target}'
+                    state[old] = state.pop(consensus_step)
+                    checkpoint.write_text(json.dumps(state))
+                    local.write_bytes(donor.read_bytes())
+                    Path(str(local) + '.info').write_bytes(Path(str(donor) + '.info').read_bytes())
+                    (output / 'done').unlink()
+                    self.invoke(['--continue', '-o', output])
+                    self.assertGreater(verify(), graph_builds)
+                    state = json.loads(checkpoint.read_text())
+                    self.assertIn(consensus_step, state)
+                    self.assertNotIn(old, state)
+
+    def test_no_local_disables_local_input_at_reduction_k(self):
+        output = self.assemble('no local at reduction k', k_list=None, extra=[
+            '--reduction-k-list', '51', '--flanking-k-list', '21,31,51', '--flanking-stitched-anchors',
+            '--flanking-consensus-only', '--no-local'])
+        self.assertTrue((output / 'tmp/flanking/k51/51.sdbg_info').exists())
+        self.assertFalse((output / 'intermediate_contigs/flanking/k31.local.fa').exists())
+        self.assertNotIn('Consensus local contigs for k = 31 -> 51', (output / 'log').read_text())
 
     def test_phase_override_is_independent_of_shared_option_order(self):
         for index, args in enumerate([
