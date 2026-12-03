@@ -14,7 +14,10 @@ pass then assembles the full configured k-list, by default
 At the handoff and every subsequent flanking transition, the consensus stage runs:
 
 1. Extract contig ends to `OUT_DIR/tmp/k21/k21.contig_ends.fa` for the default handoff.
-2. Map merged and unmerged FLASH gzip FASTA exports listed in `assembly_inputs.json` to that file with Minimap2.
+2. Stream all merged and unmerged FLASH gzip FASTA exports listed in
+   `assembly_inputs.json` through one Minimap2 invocation. The same index is
+   reused for every query file. Parallel mapping workers retain only primary
+   alignments with outward soft clips; rejected reads are not written to SAM.
 3. Build outward consensus extensions in native C++.
 4. Publish extended records as `intermediate_contigs/k21.local.fa` and its info file.
 5. At the handoff, build the flanking seed graph from the smallest reduction k's sequences. Thereafter,
@@ -61,7 +64,7 @@ without a reduction list retain their increasing-k path without a handoff.
 tmp/k21/k21.contig_ends.fa
 tmp/k21/k21.contig_ends.extended.fa
 tmp/k21/k21.contig_ends.extended.fa.info
-tmp/k21/flank_mapping/library.N.sam
+tmp/k21/flank_mapping/reads.sam
 tmp/k21/flank_mapping/mapping.json
 tmp/k21/flank_mapping/consensus.tsv
 tmp/k21/flank_mapping/consensus.json
@@ -102,8 +105,10 @@ The native workflow forwards its CPU count to `endconsensus -t N`. Standalone
 calls retain a one-worker default when `-t` is omitted. `--threads N` and
 `--num-cpu-threads N` are also accepted before the positional arguments.
 
-SAM files are split into byte ranges at query-group boundaries, so one large
-SAM can use multiple workers without splitting a read's deduplication state.
+The workflow runs `endconsensus --independent-reads` and splits the filtered
+SAM at line boundaries; each retained record belongs to an independent read.
+For ordinary standalone SAMs, the default splits at query-group boundaries
+to preserve per-query deduplication.
 Each worker uses its own input stream and packed-read scratch space. Shared
 vote arrays/counters use 4,096 sharded locks rather than one complete pileup
 per worker. Final consensus strings are computed in bounded blocks of 1,024

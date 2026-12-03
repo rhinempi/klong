@@ -131,7 +131,7 @@ class NativeWorkflowTest(unittest.TestCase):
             extended = output / ('tmp/' + phase + 'k{}/k{}.contig_ends.extended.fa'.format(k, k))
             self.assertEqual(local.read_bytes(), extended.read_bytes())
             self.assertEqual(Path(str(local) + '.info').read_bytes(), Path(str(extended) + '.info').read_bytes())
-            self.assertTrue((extended.parent / 'flank_mapping/library.0.sam').exists())
+            self.assertTrue((extended.parent / 'flank_mapping/reads.sam').exists())
         final = output / 'final.contigs.fa'
         self.assertTrue(fasta(final))
         before = final.read_bytes()
@@ -185,7 +185,66 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertTrue(all(line.split()[-1] == '0' for line in info[2::2]))
         mapping = json.loads((output / 'tmp/k21/flank_mapping/mapping.json').read_text())
         self.assertEqual([entry['path'] for entry in mapping['configuration']['queries']], inputs)
-        self.assertEqual(len(mapping['outputs']), 3)
+        self.assertEqual(mapping['outputs'], [str(output / 'tmp/k21/flank_mapping/reads.sam')])
+        log = (output / 'log').read_text()
+        reference = str(output / 'tmp/k21/k21.contig_ends.fa')
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core","minimap2"' in line and reference in line]
+        self.assertEqual(len(commands), 1)
+        self.assertEqual(commands[0][-len(inputs) - 1:], [reference, *inputs])
+        self.assertIn('--sam-outward-only', commands[0])
+
+    def test_minimap2_one_index_parallel_outward_filter_preserves_consensus(self):
+        root = self.root / 'one index outward mapping'
+        root.mkdir()
+        genome = self.genome
+        reference = root / 'ends.fa'
+        reference.write_text('>left|start\n' + genome[100:390] + '\n>right|end\n' + genome[650:940] +
+                             '\n>whole\n' + genome[1100:1290] + '\n')
+        rev = str.maketrans('ACGT', 'TGCA')
+        libraries = [
+            [('duplicate', genome[65:210]), ('unclipped', genome[180:310]),
+             ('internal_clip', genome[170:275] + 'A' * 40)],
+            [('duplicate', genome[65:210].translate(rev)[::-1]), ('wrong_left', genome[610:760])],
+            [('right', genome[850:980]), ('wrong_right', genome[300:430]),
+             ('whole_left', genome[1070:1200]), ('whole_right', genome[1210:1330]), ('unmapped', 'A' * 140)],
+        ]
+        params = ['--core', 'minimap2', '-x', 'sr', '-a', '-Y', '--secondary=no', '--frag=no']
+        queries, unfiltered = [], []
+        for i, records in enumerate(libraries):
+            query, sam = root / f'lib-{i}.fq.gz', root / f'old-{i}.sam'
+            with gzip.open(query, 'wt') as out:
+                out.write(fastq(records))
+            self.invoke(params + ['-t', 2, '-o', sam, reference, query])
+            queries.append(query)
+            unfiltered.append(sam)
+
+        def sam_records(path):
+            return [line.split('\t') for line in path.read_text().splitlines() if not line.startswith('@')]
+
+        self.assertTrue(any(int(row[1]) & 4 for row in sam_records(unfiltered[2])))
+        self.assertTrue(any(row[0] == 'internal_clip' and 'S' in row[5] for row in sam_records(unfiltered[0])))
+        old = root / 'old.fa'
+        self.invoke(['--core', 'endconsensus', '-t', 2, reference, old, root / 'old.tsv', *unfiltered])
+        previous = None
+        for threads in (1, 4):
+            sam, extended = root / f'filtered-{threads}.sam', root / f'new-{threads}.fa'
+            run = self.invoke(params + ['--sam-outward-only', '-t', threads, '-o', sam, reference, *queries])
+            self.assertEqual(run.stderr.count('loaded/built the index'), 1)
+            self.assertEqual(sum(line.startswith('@SQ\t') for line in sam.read_text().splitlines()), 3)
+            records = sam_records(sam)
+            self.assertCountEqual([row[0] for row in records],
+                                  ['duplicate', 'duplicate', 'right', 'whole_left', 'whole_right'])
+            self.assertTrue(all(not int(row[1]) & (4 | 256 | 2048) and 'S' in row[5] for row in records))
+            self.assertEqual({int(row[1]) & 16 for row in records if row[0] == 'duplicate'}, {0, 16})
+            self.invoke(['--core', 'endconsensus', '--independent-reads', '-t', threads,
+                         reference, extended, root / f'new-{threads}.tsv', sam])
+            self.assertEqual(extended.read_bytes(), old.read_bytes())
+            self.assertEqual(Path(str(extended) + '.info').read_bytes(), Path(str(old) + '.info').read_bytes())
+            self.assertIn('>left|start flag=0 multi=2', extended.read_text())
+            if previous is not None:
+                self.assertEqual(records, previous)
+            previous = records
 
     def test_all_unmerged_pairs_still_build_library_and_map_for_consensus(self):
         # The synthetic pairs overlap by only 40 bp, so requiring 90 prevents merging.
@@ -932,8 +991,8 @@ class NativeWorkflowTest(unittest.TestCase):
         output = self.assemble('consensus upgrade')
         checkpoint = output / 'checkpoints.native.json'
         state = json.loads(checkpoint.read_text())
-        prefix = 'consensus-local-read-support-primary-580-all-flash-v8-k'
-        old_prefix = 'consensus-local-read-support-primary-290-v6-k'
+        prefix = 'consensus-local-read-support-primary-580-all-flash-v9-k'
+        old_prefix = 'consensus-local-read-support-primary-580-all-flash-v8-k'
         for key in list(state):
             if prefix in key:
                 state[key.replace(prefix, old_prefix)] = state.pop(key)
@@ -942,17 +1001,19 @@ class NativeWorkflowTest(unittest.TestCase):
         marker = mapping / 'mapping.json'
         cached = json.loads(marker.read_text())
         cached['configuration']['parameters'] = [param for param in cached['configuration']['parameters']
-                                                  if param != '--secondary=no'] + ['--secondary=yes', '--secondary-seq']
+                                                  if param not in ('--frag=no', '--sam-outward-only')]
+        cached['outputs'] = [str(mapping / 'library.0.sam')]
         marker.write_text(json.dumps(cached))
-        (mapping / 'library.0.sam').write_text('stale secondary-enabled alignment')
+        (mapping / 'library.0.sam').write_text('stale unfiltered alignment')
         (output / 'done').unlink()
         (output / 'final.contigs.fa').unlink()
         self.invoke(['--continue', '-o', output])
         self.assertTrue((output / 'done').exists())
         self.assertIn('--secondary=no', json.loads(marker.read_text())['configuration']['parameters'])
-        self.assertTrue((mapping / 'library.0.sam').read_text().startswith('@'))
+        self.assertIn('--sam-outward-only', json.loads(marker.read_text())['configuration']['parameters'])
+        self.assertTrue((mapping / 'reads.sam').read_text().startswith('@'))
         self.assertEqual(json.loads((mapping / 'consensus.json').read_text())['algorithm'],
-                         'outward-plurality-read-support-primary-580-all-flash-v8')
+                         'outward-plurality-read-support-primary-580-all-flash-v9')
         state = json.loads(checkpoint.read_text())
         self.assertTrue(any(prefix in key for key in state))
         self.assertFalse(any(old_prefix in key for key in state))
@@ -1109,7 +1170,7 @@ class NativeWorkflowTest(unittest.TestCase):
                 if not anchored:
                     checkpoint = output / 'checkpoints.native.json'
                     state = json.loads(checkpoint.read_text())
-                    consensus_step = f'flanking/consensus-local-read-support-primary-580-all-flash-v8-k31-k{target}'
+                    consensus_step = f'flanking/consensus-local-read-support-primary-580-all-flash-v9-k31-k{target}'
                     old = f'flanking/reduction-local-k51-for-k31-to-k{target}'
                     state[old] = state.pop(consensus_step)
                     checkpoint.write_text(json.dumps(state))
@@ -1257,7 +1318,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertFalse(Path(options['temp_dir']).exists())
         self.assertTrue((output / 'tmp/flash/library.0.merged.fa.gz').exists())
         self.assertTrue((output / 'tmp/k21/k21.contig_ends.extended.fa').exists())
-        self.assertTrue((output / 'tmp/flanking/k21/flank_mapping/library.0.sam').exists())
+        self.assertTrue((output / 'tmp/flanking/k21/flank_mapping/reads.sam').exists())
         self.assertTrue((output / 'done').exists())
 
     def test_corrupt_compressed_input_does_not_publish_completion(self):

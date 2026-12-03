@@ -803,7 +803,7 @@ class Driver {
   }
   void consensus_local(int k, int to, const std::string &source, const std::string &reference,
                        const std::string &output, const std::string &stage = "") {
-    checkpoint(stage + "consensus-local-read-support-primary-580-all-flash-v8-k" + number(k) + "-k" + number(to),
+    checkpoint(stage + "consensus-local-read-support-primary-580-all-flash-v9-k" + number(k) + "-k" + number(to),
                {output, output + ".info"}, [&]() {
       log("Consensus local contigs for k = " + number(k) + " -> " + number(to));
       std::string manifest = opt.out_dir + "/tmp/flash/assembly_inputs.json";
@@ -815,42 +815,41 @@ class Driver {
       extract_ends(k, source, reference);
       if (queries.empty() || !size(reference)) { atomic_text(output, ""); atomic_text(output + ".info", "0 0\n"); return; }
       std::string mapping = parent(reference) + "/flank_mapping"; mkdirs(mapping);
-      Args params{"-x", "sr", "-a", "-Y", "--secondary=no",
+      Args params{"-x", "sr", "-a", "-Y", "--secondary=no", "--frag=no", "--sam-outward-only",
                   "-t", number(opt.num_cpu_threads), "-I", "55G"};
       Json configuration{{"version", MM_VERSION}, {"parameters", params}, {"reference", signature(reference)}};
       configuration["queries"] = Json::array();
-      Args alignments;
-      for (size_t i = 0; i < queries.size(); ++i) {
-        configuration["queries"].push_back(signature(queries[i]));
-        alignments.push_back(mapping + "/library." + number(i) + ".sam");
-      }
+      for (const auto &query : queries) configuration["queries"].push_back(signature(query));
+      const std::string alignment = mapping + "/reads.sam";
+      const Args alignments{alignment};
       bool cached = false;
       if (opt.continue_mode && exists(mapping + "/mapping.json")) {
         Json previous = read_json(mapping + "/mapping.json");
         cached = previous.value("configuration", Json()) == configuration && previous.value("outputs", Json()) == Json(alignments);
-        for (const auto &alignment : alignments) if (!exists(alignment) || !size(alignment)) cached = false;
+        if (!exists(alignment) || !size(alignment)) cached = false;
       }
       if (!cached) {
         remove_file(mapping + "/mapping.json");
-        for (size_t i = 0; i < queries.size(); ++i) {
-          Args args{"minimap2"}; args.insert(args.end(), params.begin(), params.end());
-          args.insert(args.end(), {"-o", alignments[i] + ".tmp", reference, queries[i]});
-          try { core(args, "Map assembly reads to k = " + number(k) + " contig ends", true); replace(alignments[i] + ".tmp", alignments[i]); }
-          catch (...) { remove_file(alignments[i] + ".tmp"); throw; }
-        }
+        Args args{"minimap2"}; args.insert(args.end(), params.begin(), params.end());
+        args.insert(args.end(), {"-o", alignment + ".tmp", reference});
+        args.insert(args.end(), queries.begin(), queries.end());
+        try {
+          core(args, "Map assembly reads to k = " + number(k) + " contig ends (" +
+               number(queries.size()) + " read libraries, one index)", true);
+          replace(alignment + ".tmp", alignment);
+        } catch (...) { remove_file(alignment + ".tmp"); throw; }
         atomic_json(mapping + "/mapping.json", {{"configuration", configuration}, {"outputs", alignments}});
-      }
+      } else log("Reuse contig-end mappings for k = " + number(k));
       std::string extended = reference.substr(0, reference.size() - 3) + ".extended.fa";
       std::string stats = mapping + "/consensus.tsv";
-      Args args{"endconsensus", "-t", number(opt.num_cpu_threads), reference, extended + ".tmp", stats + ".tmp"};
-      args.insert(args.end(), alignments.begin(), alignments.end());
+      Args args{"endconsensus", "--independent-reads", "-t", number(opt.num_cpu_threads),
+                reference, extended + ".tmp", stats + ".tmp", alignment};
       try {
         core(args, "Build outward contig-end consensus at k = " + number(k), true);
         replace(extended + ".tmp", extended); replace(extended + ".tmp.info", extended + ".info"); replace(stats + ".tmp", stats);
       } catch (...) { remove_file(extended + ".tmp"); remove_file(extended + ".tmp.info"); remove_file(stats + ".tmp"); throw; }
-      Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v8"}, {"reference", signature(reference)}};
-      consensus["alignments"] = Json::array();
-      for (const auto &alignment : alignments) consensus["alignments"].push_back(signature(alignment));
+      Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v9"},
+                     {"reference", signature(reference)}, {"alignments", Json::array({signature(alignment)})}};
       atomic_json(mapping + "/consensus.json", consensus);
       copy(extended, output + ".tmp"); copy(extended + ".info", output + ".info.tmp");
       replace(output + ".tmp", output); replace(output + ".info.tmp", output + ".info");

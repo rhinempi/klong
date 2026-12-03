@@ -420,7 +420,24 @@ typedef struct {
 	int *n_reg, *seg_off, *n_seg, *rep_len, *frag_gap;
 	mm_reg1_t **reg;
 	mm_tbuf_t **buf;
+	int *outward_reg;
 } step_t;
+
+static int has_outward_softclip(const mm_idx_t *mi, const mm_reg1_t *r, int query_len)
+{
+	const mm_idx_seq_t *ref;
+	int left, right;
+	size_t name_len;
+	if (!r->p || !r->sam_pri || r->id != r->parent) return 0;
+	ref = &mi->seq[r->rid];
+	// Match the reference-oriented terminal soft clips written by SAM output.
+	left = (r->rev? query_len - r->qe : r->qs) > r->rs;
+	right = (r->rev? r->qs : query_len - r->qe) > (int64_t)ref->len - r->re;
+	if (!left && !right) return 0;
+	name_len = strlen(ref->name);
+	if (left && (name_len < 4 || strcmp(ref->name + name_len - 4, "|end") != 0)) return 1;
+	return right && (name_len < 6 || strcmp(ref->name + name_len - 6, "|start") != 0);
+}
 
 static void worker_for(void *_data, long i, int tid) // kt_for() callback
 {
@@ -469,6 +486,16 @@ static void worker_for(void *_data, long i, int tid) // kt_for() callback
 				}
 			}
 		}
+	if (s->outward_reg) {
+		for (j = 0; j < s->n_seg[i]; ++j) {
+			int k, pos = off + j;
+			for (k = 0; k < s->n_reg[pos]; ++k)
+				if (has_outward_softclip(s->p->mi, &s->reg[pos][k], qlens[j])) {
+					s->outward_reg[pos] = k + 1;
+					break;
+				}
+		}
+	}
 	if (mm_dbg_flag & MM_DBG_PRINT_QNAME)
 		fprintf(stderr, "QT\t%s\t%d\t%.6f\n", s->seq[off].name, tid, realtime() - t);
 }
@@ -558,6 +585,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			for (i = 0; i < p->n_threads; ++i)
 				s->buf[i] = mm_tbuf_init();
 			s->n_reg = (int*)calloc(5 * s->n_seq, sizeof(int));
+			if (p->opt->flag & MM_F_SAM_OUTWARD_ONLY)
+				s->outward_reg = (int*)calloc(s->n_seq, sizeof(int));
 			s->seg_off = s->n_reg + s->n_seq; // seg_off, n_seg, rep_len and frag_gap are allocated together with n_reg
 			s->n_seg = s->seg_off + s->n_seq;
 			s->rep_len = s->n_seg + s->n_seq;
@@ -609,6 +638,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
 					for (j = 0; j < s->n_reg[i]; ++j) {
 						const mm_reg1_t *r = &s->reg[i][j];
 						assert(!r->sam_pri || r->id == r->parent);
+						if (s->outward_reg && s->outward_reg[i] != j + 1)
+							continue;
 						if ((p->opt->flag & MM_F_NO_PRINT_2ND) && r->id != r->parent)
 							continue;
 						if (p->opt->flag & MM_F_OUT_SAM)
@@ -617,7 +648,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
 							mm_write_paf4(&p->str, mi, t, r, km, p->opt->flag, s->rep_len[i], s->n_seg[k], i - seg_st);
 						mm_err_puts(p->str.s);
 					}
-				} else if ((p->opt->flag & MM_F_PAF_NO_HIT) || ((p->opt->flag & MM_F_OUT_SAM) && !(p->opt->flag & MM_F_SAM_HIT_ONLY))) { // output an empty hit, if requested
+				} else if (!s->outward_reg &&
+				           ((p->opt->flag & MM_F_PAF_NO_HIT) || ((p->opt->flag & MM_F_OUT_SAM) && !(p->opt->flag & MM_F_SAM_HIT_ONLY)))) {
 					if (p->opt->flag & MM_F_OUT_SAM)
 						mm_write_sam3(&p->str, mi, t, i - seg_st, -1, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i]);
 					else
@@ -634,6 +666,7 @@ static void *worker_pipeline(void *shared, int step, void *in)
 			}
 		}
 		free(s->reg); free(s->n_reg); free(s->seq); // seg_off, n_seg, rep_len and frag_gap were allocated with reg; no memory leak here
+		free(s->outward_reg);
 		km_destroy(km);
 		if (mm_verbose >= 3)
 			fprintf(stderr, "[M::%s::%.3f*%.2f] mapped %d sequences\n", __func__, realtime() - mm_realtime0, cputime() / (realtime() - mm_realtime0), s->n_seq);

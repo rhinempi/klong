@@ -282,11 +282,15 @@ Contigs shorter than 580 bp are retained whole and may extend on both sides.
 Contigs of 580 bp or longer produce separate 290 bp `|start` and `|end` references,
 each eligible only for outward extension.
 
-Consensus mappings use `-x sr -a -Y --secondary=no -t N -I 55G`.
-Only primary alignments contribute outward soft-clipped bases; unmapped,
-secondary, and supplementary alignments are excluded. No additional MAPQ or
-minimum read-support threshold is applied. Ambiguous reads can still contribute
-at the primary placement selected by Minimap2, including MAPQ 0 placements.
+Consensus mappings use `-x sr -a -Y --secondary=no --frag=no --sam-outward-only -t N -I 55G`.
+Minimap2 builds one index per consensus reference and reads the FLASH FASTA
+exports sequentially against that index without concatenating them on disk.
+The mapping workers select primary alignments with a soft clip beyond an
+eligible reference end. Only those records are written to
+`flank_mapping/reads.sam`; unmapped reads and other alignments are not
+serialized. No additional MAPQ or minimum read-support threshold is applied.
+Ambiguous reads can still contribute at the selected primary placement,
+including MAPQ 0 placements.
 
 Each extended FASTA record has `multi=N`, where N counts reads contributing valid
 outward A/C/G/T votes for that reference end, including minority votes. Reads
@@ -294,27 +298,26 @@ merely aligning inside the reference are not counted. This is one multiplicity
 for the whole extended record, not per-base extension coverage. It is capped at
 65,535 for binary edge storage; `support_reads` preserves the uncapped count.
 `consensus.tsv` retains primary/overhang counts; the compatibility column
-`secondary_reads` is now always zero. `primary_reads` counts alignment records;
-`overhang_reads` is the per-query-group deduplicated support count used for multiplicity.
+`secondary_reads` is always zero. For workflow SAMs, `primary_reads` counts only
+the primary alignments retained by the outward filter. `overhang_reads` counts
+reads with valid outward base votes and is used for multiplicity.
 
-The consensus engine uses the workflow CPU count for query-boundary SAM ranges
-and bounded parallel consensus calling; ordered output is byte-identical across
-thread counts. Standalone syntax is `megahit endconsensus -t N ends.fa extended.fa
-stats.tsv input.sam ...` (omit `-t` for one worker). Cached consensus remains valid
-because threading does not change the algorithm or output format. See
+The consensus engine uses the workflow CPU count for SAM ranges and bounded
+parallel consensus calling; ordered output is byte-identical across thread
+counts. Standalone syntax is `megahit endconsensus -t N ends.fa extended.fa
+stats.tsv input.sam ...` (omit `-t` for one worker). See
 [consensus details](contig-end-consensus.md) for memory behavior and measurements.
 
-Alignments must be grouped by query name, as in the workflow's unsorted Minimap2
-SAM output. A query contributes at most once per reference end within its group,
-using the first primary placement with an eligible outward vote. Normal mapping
-therefore uses a read at only its selected primary reference end. This uses only
-per-query bookkeeping. Each SAM file is a
-separate read library; query names should be unique within a library. Coordinate-
-sorted or arbitrarily interleaved SAM must first be grouped by query name.
+The workflow uses `endconsensus --independent-reads` because its filtered SAM
+has at most one primary record per read. This preserves separate votes from
+reads that happen to share a name across libraries. With an ordinary SAM,
+omit that flag and group alignments by query name: a query then contributes
+at most once per reference end within its group. Each standalone input SAM
+is treated as a separate read library.
 
 The versioned consensus checkpoint forces incomplete older runs to regenerate
 consensus and downstream stages; changed mapping parameters invalidate cached
-secondary-enabled SAM. Already completed runs still remain completed on `--continue`;
+per-library SAMs. Already completed runs still remain completed on `--continue`;
 use a fresh output directory to rebuild them with the new consensus behavior.
 
 **Reduction and descending assembly.** For a list such as `21,31,41,51`,

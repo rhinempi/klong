@@ -110,7 +110,7 @@ std::string Consensus(const std::vector<Counts> &votes) {
 
 // Move each cut past its current query group, preserving per-read deduplication.
 std::streamoff QueryBoundary(const std::string &path, std::streamoff offset,
-                             std::streamoff length) {
+                             std::streamoff length, bool independent_reads) {
   if (offset == 0 || offset == length) return offset;
   std::ifstream source(path, std::ios::binary);
   if (!source) throw std::runtime_error("Cannot open SAM: " + path);
@@ -123,6 +123,7 @@ std::streamoff QueryBoundary(const std::string &path, std::streamoff offset,
   while (source) {
     auto position = source.tellg();
     if (!std::getline(source, line)) break;
+    if (independent_reads) return position;
     if (!line.empty() && line.back() == '\r') line.pop_back();
     if (line.empty()) continue;
     if (line[0] == '@') return position;
@@ -135,7 +136,8 @@ std::streamoff QueryBoundary(const std::string &path, std::streamoff offset,
   return length;
 }
 
-std::vector<SamRange> SplitSam(const std::vector<std::string> &paths, int threads) {
+std::vector<SamRange> SplitSam(const std::vector<std::string> &paths, int threads,
+                               bool independent_reads) {
   std::vector<SamRange> ranges;
   for (const auto &path : paths) {
     std::ifstream source(path, std::ios::binary | std::ios::ate);
@@ -145,7 +147,7 @@ std::vector<SamRange> SplitSam(const std::vector<std::string> &paths, int thread
     std::streamoff begin = 0;
     for (int i = 1; i <= threads; ++i) {
       auto target = (length / threads) * i + (length % threads) * i / threads;
-      auto end = QueryBoundary(path, target, length);
+      auto end = QueryBoundary(path, target, length, independent_reads);
       if (end > begin) ranges.push_back({path, begin, end});
       begin = end;
     }
@@ -154,7 +156,8 @@ std::vector<SamRange> SplitSam(const std::vector<std::string> &paths, int thread
 }
 
 void ProcessSam(const SamRange &range, std::vector<Reference> *references,
-                const std::unordered_map<std::string, size_t> &index, VoteLocks &locks) {
+                const std::unordered_map<std::string, size_t> &index, VoteLocks &locks,
+                bool independent_reads) {
   const auto &path = range.path;
   std::ifstream source(path, std::ios::binary);
   if (!source) throw std::runtime_error("Cannot open SAM: " + path);
@@ -190,7 +193,7 @@ void ProcessSam(const SamRange &range, std::vector<Reference> *references,
       }
       if (fields.size() < 11) throw std::runtime_error("SAM requires at least 11 fields");
       // Minimap2 groups a query's alignments; retain only that query's voted ends.
-      if (fields[0] != current_read) {
+      if (!independent_reads && fields[0] != current_read) {
         current_read = fields[0];
         voted_references.clear();
       }
@@ -204,7 +207,8 @@ void ProcessSam(const SamRange &range, std::vector<Reference> *references,
         std::lock_guard<std::mutex> lock(mutex);
         ++ref.primary_reads;
       }
-      if (std::find(voted_references.begin(), voted_references.end(), entry->second) != voted_references.end()) continue;
+      if (!independent_reads &&
+          std::find(voted_references.begin(), voted_references.end(), entry->second) != voted_references.end()) continue;
       if (fields[9] == "*") continue;
       uint64_t position = Number(fields[3]);
       if (position == 0 || position > ref.sequence.size()) throw std::runtime_error("SAM POS outside reference");
@@ -270,7 +274,7 @@ void ProcessSam(const SamRange &range, std::vector<Reference> *references,
       }
       if (voted) {
         ++ref.overhang_reads;
-        voted_references.push_back(entry->second);
+        if (!independent_reads) voted_references.push_back(entry->second);
       }
     } catch (const std::exception &error) {
       auto location = range.begin == 0 ? std::to_string(line_number) : "byte " + std::to_string(line_offset);
@@ -285,9 +289,11 @@ void ProcessSam(const SamRange &range, std::vector<Reference> *references,
 int main_contig_end_consensus(int argc, char **argv) {
   try {
     int first = 1, threads = 1;
+    bool independent_reads = false;
     while (first < argc) {
       std::string option(argv[first]);
       if (option == "--") { ++first; break; }
+      if (option == "--independent-reads") { independent_reads = true; ++first; continue; }
       if (option != "-t" && option != "--threads" && option != "--num-cpu-threads") break;
       if (++first >= argc) throw std::runtime_error("Missing consensus thread count");
       auto value = Number(argv[first++]);
@@ -296,7 +302,7 @@ int main_contig_end_consensus(int argc, char **argv) {
       threads = static_cast<int>(value);
     }
     if (argc - first < 4) throw std::runtime_error(
-        "Usage: endconsensus [-t threads] <ends.fa> <extended.fa> <stats.tsv> <alignments.sam>...");
+        "Usage: endconsensus [-t threads] [--independent-reads] <ends.fa> <extended.fa> <stats.tsv> <alignments.sam>...");
     threads = std::min(threads, std::max(1, omp_get_num_procs()));
     std::vector<Reference> references;
     std::unordered_map<std::string, size_t> index;
@@ -312,14 +318,14 @@ int main_contig_end_consensus(int argc, char **argv) {
     }
     std::vector<std::string> paths;
     for (int i = first + 3; i < argc; ++i) paths.emplace_back(argv[i]);
-    auto ranges = SplitSam(paths, threads);
+    auto ranges = SplitSam(paths, threads, independent_reads);
     int workers = std::min(threads, std::max(1, static_cast<int>(ranges.size())));
     std::cerr << "Consensus workers: " << workers << ", SAM ranges: " << ranges.size() << '\n';
     VoteLocks locks;
     std::vector<std::exception_ptr> errors(ranges.size());
 #pragma omp parallel for num_threads(workers) schedule(dynamic, 1) if(workers > 1)
     for (size_t i = 0; i < ranges.size(); ++i) {
-      try { ProcessSam(ranges[i], &references, index, locks); }
+      try { ProcessSam(ranges[i], &references, index, locks, independent_reads); }
       catch (...) { errors[i] = std::current_exception(); }
     }
     for (const auto &error : errors) if (error) std::rethrow_exception(error);

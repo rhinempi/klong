@@ -87,6 +87,7 @@ static ko_longopt_t long_options[] = {
 	{ "pass1",          ko_required_argument, 362 },
 	{ "spsc-scale",     ko_required_argument, 363 },
 	{ "spsc0",          ko_required_argument, 364 },
+	{ "sam-outward-only", ko_no_argument,    365 },
 	{ "dbg-seed-occ",   ko_no_argument,       501 },
 	{ "help",           ko_no_argument,       'h' },
 	{ "max-intron-len", ko_required_argument, 'G' },
@@ -244,6 +245,7 @@ int main(int argc, char *argv[])
 		else if (c == 340) fn_bed_junc = o.arg; // --junc-bed
 		else if (c == 341) opt.junc_bonus = atoi(o.arg); // --junc-bonus
 		else if (c == 342) opt.flag |= MM_F_SAM_HIT_ONLY; // --sam-hit-only
+		else if (c == 365) opt.flag |= MM_F_SAM_OUTWARD_ONLY | MM_F_SAM_HIT_ONLY;
 		else if (c == 343) opt.chain_gap_scale = atof(o.arg); // --chain-gap-scale
 		else if (c == 351) opt.chain_skip_scale = atof(o.arg); // --chain-skip-scale
 		else if (c == 344) alt_list = o.arg; // --alt
@@ -391,6 +393,7 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "    -j FILE      junctions in BED12 to extend *short* RNA-seq alignment []\n");
 		fprintf(fp_help, "  Input/Output:\n");
 		fprintf(fp_help, "    -a           output in the SAM format (PAF by default)\n");
+		fprintf(fp_help, "    --sam-outward-only  emit primary SAM alignments with soft clips extending past a reference end\n");
 		fprintf(fp_help, "    -o FILE      output alignments to FILE [stdout]\n");
 		fprintf(fp_help, "    -L           write CIGAR with >65535 ops at the CG tag\n");
 		fprintf(fp_help, "    -R STR       SAM read group line in a format like '@RG\\tID:foo\\tSM:bar' []\n");
@@ -418,7 +421,12 @@ int main(int argc, char *argv[])
 		return fp_help == stdout? 0 : 1;
 	}
 
-	if ((opt.flag & MM_F_SR) && argc - o.ind > 3) {
+	if ((opt.flag & MM_F_SAM_OUTWARD_ONLY) &&
+	    (!(opt.flag & MM_F_OUT_SAM) || (opt.flag & MM_F_FRAG_MODE) || opt.split_prefix)) {
+		fprintf(stderr, "[ERROR] --sam-outward-only requires -a --frag=no without --split-prefix\n");
+		return 1;
+	}
+	if ((opt.flag & MM_F_SR) && (opt.flag & MM_F_FRAG_MODE) && argc - o.ind > 3) {
 		fprintf(stderr, "[ERROR] incorrect input: in the sr mode, please specify no more than two query files.\n");
 		return 1;
 	}
@@ -436,6 +444,12 @@ int main(int argc, char *argv[])
 		fprintf(stderr, "[WARNING]\033[1;31m `-N 0' reduces alignment accuracy. Please use --secondary=no to suppress secondary alignments.\033[0m\n");
 	while ((mi = mm_idx_reader_read(idx_rdr, n_threads)) != 0) {
 		int ret;
+		if ((opt.flag & MM_F_SAM_OUTWARD_ONLY) && !mm_idx_reader_eof(idx_rdr)) {
+			fprintf(stderr, "[ERROR] --sam-outward-only requires a single-part index; increase -I\n");
+			mm_idx_destroy(mi);
+			mm_idx_reader_close(idx_rdr);
+			return 1;
+		}
 		if ((opt.flag & MM_F_CIGAR) && (mi->flag & MM_I_NO_SEQ)) {
 			fprintf(stderr, "[ERROR] the prebuilt index doesn't contain sequences.\n");
 			mm_idx_destroy(mi);
