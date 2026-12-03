@@ -784,26 +784,87 @@ class Driver {
   }
   void extract_ends(int k, const std::string &source, const std::string &output) {
     mkdirs(parent(output));
-    std::ostringstream fasta;
+    enum Side : uint8_t { Whole, Start, End };
+    struct Record {
+      size_t header, sequence;
+      uint64_t prefix;
+      uint16_t length;
+      Side side;
+    };
+    std::string fasta;
+    std::vector<Record> records;
+    auto add = [&](const std::string &header, const char *sequence, size_t length, Side side) {
+      const auto begin = fasta.size();
+      fasta.append(header).push_back('\n');
+      const auto offset = fasta.size();
+      fasta.append(sequence, length).push_back('\n');
+      // The first eight bytes usually decide the sequence comparison.
+      uint64_t prefix = 0;
+      for (size_t i = 0; i < std::min(length, sizeof(prefix)); ++i)
+        prefix |= uint64_t(static_cast<unsigned char>(sequence[i])) << (56 - 8 * i);
+      records.push_back({begin, offset, prefix, static_cast<uint16_t>(length), side});
+    };
     uint64_t whole = 0, divided = 0;
     read_fasta(source, [&](const std::string &header, const std::string &sequence) {
-      if (sequence.size() < 580) { fasta << header << '\n' << sequence << '\n'; ++whole; }
-      else {
-        size_t begin = header.find_first_not_of(" \t", 1);
-        std::string name = header.substr(begin, header.find_first_of(" \t", begin) - begin);
-        fasta << '>' << name << "|start source_length=" << sequence.size() << " region=1-290\n" << sequence.substr(0, 290) << '\n';
-        fasta << '>' << name << "|end source_length=" << sequence.size() << " region=" << sequence.size() - 289 << '-'
-              << sequence.size() << '\n' << sequence.substr(sequence.size() - 290) << '\n'; ++divided;
+      const size_t begin = header.find_first_not_of(" \t", 1);
+      const auto name_end = header.find_first_of(" \t", begin);
+      const auto name_length = (name_end == std::string::npos ? header.size() : name_end) - begin;
+      if (sequence.size() < 580) {
+        const auto end = begin + name_length;
+        const auto side = name_length >= 6 && header.compare(end - 6, 6, "|start") == 0 ? Start :
+                          name_length >= 4 && header.compare(end - 4, 4, "|end") == 0 ? End : Whole;
+        add(header, sequence.data(), sequence.size(), side);
+        ++whole;
+      } else {
+        const auto name = header.substr(begin, name_length);
+        const auto length = std::to_string(sequence.size());
+        add('>' + name + "|start source_length=" + length + " region=1-290", sequence.data(), 290, Start);
+        add('>' + name + "|end source_length=" + length + " region=" +
+            std::to_string(sequence.size() - 289) + '-' + length, sequence.data() + sequence.size() - 290, 290, End);
+        ++divided;
       }
     });
-    bool same = false;
-    if (exists(output)) { std::ifstream previous(output); std::ostringstream data; data << previous.rdbuf(); same = data.str() == fasta.str(); }
-    if (!same) atomic_text(output, fasta.str());
+    std::sort(records.begin(), records.end(), [&](const Record &a, const Record &b) {
+      if (a.prefix != b.prefix) return a.prefix < b.prefix;
+      const int cmp = fasta.compare(a.sequence, a.length, fasta, b.sequence, b.length);
+      if (cmp != 0) return cmp < 0;
+      if (a.side != b.side) return a.side < b.side;
+      return fasta.compare(a.header, a.sequence - a.header, fasta, b.header, b.sequence - b.header) < 0;
+    });
+    auto record_size = [](const Record &record) { return record.sequence - record.header + record.length + 1; };
+    bool same = exists(output) && size(output) == fasta.size();
+    if (same) {
+      std::ifstream previous(output, std::ios::binary);
+      char buffer[4096];
+      for (const auto &record : records) {
+        size_t remaining = record_size(record), offset = record.header;
+        while (remaining) {
+          const auto chunk = std::min(remaining, sizeof(buffer));
+          if (!previous.read(buffer, chunk) || std::memcmp(buffer, fasta.data() + offset, chunk) != 0) {
+            same = false;
+            break;
+          }
+          remaining -= chunk;
+          offset += chunk;
+        }
+        if (!same) break;
+      }
+    }
+    if (!same) {
+      const auto temporary = output + ".tmp";
+      try {
+        std::ofstream sorted(temporary, std::ios::binary);
+        for (const auto &record : records) sorted.write(fasta.data() + record.header, record_size(record));
+        sorted.close();
+        if (!sorted) throw Error("Cannot write " + temporary);
+        replace(temporary, output);
+      } catch (...) { remove_file(temporary); throw; }
+    }
     log("Contig ends from k = " + number(k) + ": " + number(whole) + " whole, " + number(divided) + " split");
   }
   void consensus_local(int k, int to, const std::string &source, const std::string &reference,
                        const std::string &output, const std::string &stage = "") {
-    checkpoint(stage + "consensus-local-read-support-primary-580-all-flash-v9-k" + number(k) + "-k" + number(to),
+    checkpoint(stage + "consensus-local-read-support-primary-580-all-flash-v10-k" + number(k) + "-k" + number(to),
                {output, output + ".info"}, [&]() {
       log("Consensus local contigs for k = " + number(k) + " -> " + number(to));
       std::string manifest = opt.out_dir + "/tmp/flash/assembly_inputs.json";
@@ -817,7 +878,8 @@ class Driver {
       std::string mapping = parent(reference) + "/flank_mapping"; mkdirs(mapping);
       Args params{"-x", "sr", "-a", "-Y", "--secondary=no", "--frag=no", "--sam-outward-only",
                   "-t", number(opt.num_cpu_threads), "-I", "55G"};
-      Json configuration{{"version", MM_VERSION}, {"parameters", params}, {"reference", signature(reference)}};
+      Json configuration{{"version", MM_VERSION}, {"parameters", params}, {"reference", signature(reference)},
+                         {"reference_order", "sequence-end-header-v1"}};
       configuration["queries"] = Json::array();
       for (const auto &query : queries) configuration["queries"].push_back(signature(query));
       const std::string alignment = mapping + "/reads.sam";
@@ -848,7 +910,7 @@ class Driver {
         core(args, "Build outward contig-end consensus at k = " + number(k), true);
         replace(extended + ".tmp", extended); replace(extended + ".tmp.info", extended + ".info"); replace(stats + ".tmp", stats);
       } catch (...) { remove_file(extended + ".tmp"); remove_file(extended + ".tmp.info"); remove_file(stats + ".tmp"); throw; }
-      Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v9"},
+      Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v10"},
                      {"reference", signature(reference)}, {"alignments", Json::array({signature(alignment)})}};
       atomic_json(mapping + "/consensus.json", consensus);
       copy(extended, output + ".tmp"); copy(extended + ".info", output + ".info.tmp");

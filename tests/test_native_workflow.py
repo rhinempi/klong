@@ -991,8 +991,8 @@ class NativeWorkflowTest(unittest.TestCase):
         output = self.assemble('consensus upgrade')
         checkpoint = output / 'checkpoints.native.json'
         state = json.loads(checkpoint.read_text())
-        prefix = 'consensus-local-read-support-primary-580-all-flash-v9-k'
-        old_prefix = 'consensus-local-read-support-primary-580-all-flash-v8-k'
+        prefix = 'consensus-local-read-support-primary-580-all-flash-v10-k'
+        old_prefix = 'consensus-local-read-support-primary-580-all-flash-v9-k'
         for key in list(state):
             if prefix in key:
                 state[key.replace(prefix, old_prefix)] = state.pop(key)
@@ -1000,20 +1000,19 @@ class NativeWorkflowTest(unittest.TestCase):
         mapping = output / 'tmp/k21/flank_mapping'
         marker = mapping / 'mapping.json'
         cached = json.loads(marker.read_text())
-        cached['configuration']['parameters'] = [param for param in cached['configuration']['parameters']
-                                                  if param not in ('--frag=no', '--sam-outward-only')]
-        cached['outputs'] = [str(mapping / 'library.0.sam')]
+        del cached['configuration']['reference_order']
         marker.write_text(json.dumps(cached))
-        (mapping / 'library.0.sam').write_text('stale unfiltered alignment')
+        (mapping / 'reads.sam').write_text('stale alignment from an unsorted reference')
         (output / 'done').unlink()
         (output / 'final.contigs.fa').unlink()
         self.invoke(['--continue', '-o', output])
         self.assertTrue((output / 'done').exists())
         self.assertIn('--secondary=no', json.loads(marker.read_text())['configuration']['parameters'])
         self.assertIn('--sam-outward-only', json.loads(marker.read_text())['configuration']['parameters'])
+        self.assertEqual(json.loads(marker.read_text())['configuration']['reference_order'], 'sequence-end-header-v1')
         self.assertTrue((mapping / 'reads.sam').read_text().startswith('@'))
         self.assertEqual(json.loads((mapping / 'consensus.json').read_text())['algorithm'],
-                         'outward-plurality-read-support-primary-580-all-flash-v9')
+                         'outward-plurality-read-support-primary-580-all-flash-v10')
         state = json.loads(checkpoint.read_text())
         self.assertTrue(any(prefix in key for key in state))
         self.assertFalse(any(old_prefix in key for key in state))
@@ -1043,6 +1042,45 @@ class NativeWorkflowTest(unittest.TestCase):
                 expected['boundary_' + str(n) + '|start'] = seq[:290]
                 expected['boundary_' + str(n) + '|end'] = seq[-290:]
         self.assertEqual(actual, expected)
+
+    def test_contig_end_reference_sort_is_stable_and_reuses_mapping(self):
+        output = self.assemble('sorted ends', k_list=None, extra=[
+            '--reduction-k-list', '21', '--flanking-k-list', '31'])
+        source = output / 'intermediate_contigs/k21.contigs.fa'
+        checkpoint = output / 'checkpoints.native.json'
+        log = output / 'log'
+        reference = output / 'tmp/k21/k21.contig_ends.fa'
+        extended = output / 'tmp/k21/k21.contig_ends.extended.fa'
+        shared = self.genome[240:530]
+        records = [('z_whole', shared), ('l', shared + self.genome[900:1190]),
+                   ('r', self.genome[50:340] + shared), ('a_whole', shared),
+                   ('prefix', shared[:7])]
+
+        def resume(entries):
+            source.write_text(''.join(f'>{name} flag=0 multi=5 len={len(seq)}\n{seq}\n'
+                                      for name, seq in entries))
+            Path(str(source) + '.info').write_text(f'{len(entries)} {sum(len(s) for _, s in entries)}\n')
+            state = json.loads(checkpoint.read_text())
+            checkpoint.write_text(json.dumps({key: value for key, value in state.items()
+                                              if 'consensus-local-' not in key}))
+            (output / 'done').unlink()
+            start = log.stat().st_size
+            self.invoke(['--continue', '-o', output])
+            return log.read_bytes()[start:].decode()
+
+        resume(records)
+        first = reference.read_bytes()
+        mtime = reference.stat().st_mtime_ns
+        consensus = extended.read_bytes()
+        self.assertTrue(consensus)
+        sorted_records = fasta(reference)
+        self.assertEqual(list(sorted_records.values()), sorted(sorted_records.values()))
+        self.assertEqual([header[1:].split()[0] for header, seq in sorted_records.items() if seq == shared],
+                         ['a_whole', 'z_whole', 'l|start', 'r|end'])
+        self.assertIn('Reuse contig-end mappings for k = 21', resume(list(reversed(records))))
+        self.assertEqual(reference.stat().st_mtime_ns, mtime)
+        self.assertEqual(reference.read_bytes(), first)
+        self.assertEqual(extended.read_bytes(), consensus)
 
     def test_independent_phase_lists_and_different_starting_k(self):
         output = self.assemble('independent phase lists', extra=[
@@ -1170,7 +1208,7 @@ class NativeWorkflowTest(unittest.TestCase):
                 if not anchored:
                     checkpoint = output / 'checkpoints.native.json'
                     state = json.loads(checkpoint.read_text())
-                    consensus_step = f'flanking/consensus-local-read-support-primary-580-all-flash-v9-k31-k{target}'
+                    consensus_step = f'flanking/consensus-local-read-support-primary-580-all-flash-v10-k31-k{target}'
                     old = f'flanking/reduction-local-k51-for-k31-to-k{target}'
                     state[old] = state.pop(consensus_step)
                     checkpoint.write_text(json.dumps(state))

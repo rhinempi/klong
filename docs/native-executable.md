@@ -281,6 +281,10 @@ contig sequences.
 Contigs shorter than 580 bp are retained whole and may extend on both sides.
 Contigs of 580 bp or longer produce separate 290 bp `|start` and `|end` references,
 each eligible only for outward extension.
+Before mapping, the reference records are sorted by sequence, eligible end,
+then header. This keeps Minimap2's target order stable when parallel assembly
+writes the same contigs in a different order. The original assembly FASTAs
+are not reordered. An unchanged sorted reference keeps its mapping cache.
 
 Consensus mappings use `-x sr -a -Y --secondary=no --frag=no --sam-outward-only -t N -I 55G`.
 Minimap2 builds one index per consensus reference and reads the FLASH FASTA
