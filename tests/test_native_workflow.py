@@ -161,6 +161,91 @@ class NativeWorkflowTest(unittest.TestCase):
                          collections.Counter(self.merged))
         self.assertTrue((output / 'tmp/flash/assembly_inputs.json').exists())
 
+    def test_parallel_flash_splits_threads_and_preserves_library_order(self):
+        if len(os.sched_getaffinity(0)) < 2:
+            self.skipTest('at least two CPUs are needed for concurrent FLASH jobs')
+        rng = random.Random(241)
+        unmerged = [''.join(rng.choice('ACGT') for _ in range(100)) for _ in range(2)]
+        left, right = self.root / 'parallel mate 1.fq.gz', self.root / 'parallel mate 2.fq.gz'
+        interleaved = self.root / 'parallel interleaved.fq.gz'
+        pairs = list(zip(self.left, self.right))
+        with gzip.open(left, 'wt') as out:
+            out.write(fastq(self.left))
+        with gzip.open(right, 'wt') as out:
+            out.write(fastq(self.right))
+        with gzip.open(interleaved, 'wt') as out:
+            out.write(fastq([record for pair in pairs for record in pair] +
+                            [('not-merged/1', unmerged[0]), ('not-merged/2', unmerged[1])]))
+        output = self.assemble('parallel flash', reads=['-1', left, '-2', right, '--12', interleaved],
+                               extra=['-t', 3, '--flash-min-workers', 1, '--flash-min-overlap', 30])
+        exports = output / 'tmp/flash'
+        inputs = json.loads((exports / 'assembly_inputs.json').read_text())
+        self.assertEqual(inputs, [str(exports / name) for name in (
+            'library.0.merged.fa.gz', 'library.1.merged.fa.gz',
+            'library.1.unmerged.1.fa.gz', 'library.1.unmerged.2.fa.gz')])
+        for i in (0, 1):
+            self.assertEqual(collections.Counter(fasta(exports / f'library.{i}.merged.fa.gz').values()),
+                             collections.Counter(self.merged))
+            self.assertTrue((exports / f'library.{i}.flash.log').exists())
+        for mate, seq in enumerate(unmerged, 1):
+            self.assertEqual(fasta(exports / f'library.0.unmerged.{mate}.fa.gz'), {})
+            self.assertEqual(list(fasta(exports / f'library.1.unmerged.{mate}.fa.gz').values()), [seq])
+        self.assertEqual(collections.Counter(binary_sequences(output / 'tmp/reads.lib.bin')),
+                         collections.Counter(self.merged * 2 + unmerged))
+        log = (output / 'log').read_text()
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core","flash"' in line]
+        self.assertEqual(len(commands), 2)
+        threads = json.loads((output / 'options.json').read_text())['num_cpu_threads']
+        self.assertEqual([int(args[args.index('-t') + 1]) for args in commands],
+                         [(threads + 1) // 2, threads // 2])
+        self.assertEqual(commands[0][-2:], [str(left), str(right)])
+        self.assertIn('--interleaved-input', commands[1])
+        self.assertFalse(list(exports.glob('parallel-*')))
+
+    def test_flash_min_workers_controls_library_concurrency(self):
+        if len(os.sched_getaffinity(0)) < 5:
+            self.skipTest('five CPUs are needed to test an uneven worker budget')
+        interleaved = self.root / 'queued interleaved.fq'
+        interleaved.write_text(fastq([record for pair in zip(self.left, self.right) for record in pair]))
+        reads = ['--12', ','.join([str(interleaved)] * 3)]
+        for label, budget, min_workers, first_workers in [
+                ('default', 5, None, [3, 2]), ('custom', 5, 3, [5, 5, 5]), ('one CPU', 1, None, [1, 1, 1])]:
+            with self.subTest(label=label):
+                extra = ['-t', budget] + ([] if min_workers is None else ['--flash-min-workers', min_workers])
+                output = self.assemble('flash workers ' + label, reads=reads, extra=extra)
+                options = json.loads((output / 'options.json').read_text())
+                self.assertEqual(options['flash_min_workers'], 2 if min_workers is None else min_workers)
+                log = (output / 'log').read_text()
+                commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                            if 'command ' in line and '["--core","flash"' in line]
+                self.assertEqual(len(commands), 3)
+                workers = [int(args[args.index('-t') + 1]) for args in commands]
+                self.assertEqual(workers[:len(first_workers)], first_workers)
+                if label == 'default':
+                    self.assertIn('3 paired libraries, 2 concurrent jobs', log)
+                    self.assertIn(workers[2], (2, 3))
+                else:
+                    self.assertNotIn('concurrent jobs', log)
+                self.assertEqual(collections.Counter(binary_sequences(output / 'tmp/reads.lib.bin')),
+                                 collections.Counter(self.merged * 3))
+
+    def test_parallel_flash_failure_does_not_publish_manifest(self):
+        if len(os.sched_getaffinity(0)) < 2:
+            self.skipTest('at least two CPUs are needed for concurrent FLASH jobs')
+        good = self.root / 'parallel valid.fq'
+        good.write_text(fastq([record for pair in zip(self.left, self.right) for record in pair]))
+        bad = self.root / 'parallel invalid.fq'
+        bad.write_text('@r/1\nACGT\n+\n')
+        output = self.root / 'parallel flash failure'
+        result = self.invoke(['--12', f'{good},{bad}', '-t', 2, '--flash-min-workers', 1, '-o', output], check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('library.1.flash.log', result.stderr)
+        exports = output / 'tmp/flash'
+        self.assertFalse((exports / 'assembly_inputs.json').exists())
+        self.assertFalse((output / 'done').exists())
+        self.assertFalse(list(exports.glob('parallel-*')))
+
     def test_merged_unmerged_and_explicit_single_end_reads_are_retained(self):
         rng = random.Random(3192)
         unmerged = [''.join(rng.choice('ACGT') for _ in range(100)) for _ in range(2)]
@@ -1387,6 +1472,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_rejects_legacy_checkpoints_and_bad_options(self):
         for options in [['--k-step', '0'], ['--k-list', '21,21'], ['--flash-min-overlap', '0'],
+                        ['--flash-min-workers', '0'],
                         ['--merge-index', 'invalid'], ['--merge-dedup', 'invalid'],
                         ['--merge-sort-memory', '0'], ['--reduction-k-list', '21,61'],
                         ['--flanking-k-list', '21,63'], ['--flanking-k-list', '21,31,31'],

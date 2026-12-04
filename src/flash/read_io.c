@@ -335,6 +335,18 @@ write_fastq_read(struct output_stream *out, const struct read *r)
 }
 
 static void
+write_fasta_read(struct output_stream *out, const struct read *r)
+{
+	int skip = r->tag_len > 0 && r->tag[0] == '@' ? 1 : 0;
+	output_stream_fputc(out, '>');
+	if (r->tag_len > skip)
+		output_stream_write(out, r->tag + skip, r->tag_len - skip);
+	output_stream_fputc(out, '\n');
+	output_stream_write(out, r->seq, r->seq_len);
+	output_stream_fputc(out, '\n');
+}
+
+static void
 write_tab_delimited_read(struct output_stream *out, const struct read *r)
 {
 	const char *tag = r->tag;
@@ -387,6 +399,10 @@ void
 write_read(struct output_stream *out, const struct read_format_params *oparams,
 	   struct read *r)
 {
+	if (oparams->fmt == READ_FORMAT_FASTA) {
+		write_fasta_read(out, r);
+		return;
+	}
 	clean_read_for_write(r, oparams->phred_offset);
 
 	switch (oparams->fmt) {
@@ -410,6 +426,11 @@ write_read_pair(struct output_stream *out,
 		const struct read_format_params *oparams,
 		struct read *r1, struct read *r2)
 {
+	if (oparams->fmt == READ_FORMAT_FASTA) {
+		write_fasta_read(out, r1);
+		write_fasta_read(out, r2);
+		return;
+	}
 	clean_read_for_write(r1, oparams->phred_offset);
 	clean_read_for_write(r2, oparams->phred_offset);
 

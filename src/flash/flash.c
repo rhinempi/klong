@@ -254,6 +254,9 @@ usage(const char *argv0)
 "                          pair in the format 'tag <tab> seq_1 <tab> qual_1\n"
 "                          <tab> seq_2 <tab> qual_2'.\n"
 "\n"
+"  --fasta-output          Write FASTA instead of FASTQ. With -z, use fast\n"
+"                          gzip compression.\n"
+"\n"
 "  -o, --output-prefix=PREFIX\n"
 "                          Prefix of output files.  Default: \"out\".\n"
 "\n"
@@ -350,6 +353,7 @@ enum {
 	SUFFIX_OPTION,
 	TAB_DELIMITED_INPUT_OPTION,
 	TAB_DELIMITED_OUTPUT_OPTION,
+	FASTA_OUTPUT_OPTION,
 };
 
 static const char *optstring = "m:M:x:p:Or:f:s:IT:o:d:czt:qhv";
@@ -368,6 +372,7 @@ static const struct option longopts[] = {
 	{"interleaved-output",   no_argument,        NULL, INTERLEAVED_OUTPUT_OPTION},
 	{"tab-delimited-input",  no_argument,        NULL, TAB_DELIMITED_INPUT_OPTION},
 	{"tab-delimited-output", no_argument,        NULL, TAB_DELIMITED_OUTPUT_OPTION},
+	{"fasta-output",         no_argument,        NULL, FASTA_OUTPUT_OPTION},
 	{"output-prefix",        required_argument,  NULL, 'o'},
 	{"output-directory",     required_argument,  NULL, 'd'},
 	{"to-stdout",            no_argument,        NULL, 'c'},
@@ -398,6 +403,9 @@ input_format_str(char *buf, size_t bufsize,
 		snprintf(buf, bufsize, "Tab-delimited, phred_offset=%d",
 			 iparams->phred_offset);
 		break;
+	case READ_FORMAT_FASTA:
+		snprintf(buf, bufsize, "FASTA%s", interleaved ? ", interleaved" : "");
+		break;
 	default:
 		assert(0);
 		break;
@@ -424,6 +432,7 @@ output_format_str(char *buf, size_t bufsize,
 		}
 		break;
 	case OUT_COMPRESSION_GZIP:
+	case OUT_COMPRESSION_GZIP_FAST:
 		{
 			char *p = strchr(buf, '\0');
 			snprintf(p, &buf[bufsize] - p, ", gzip");
@@ -977,6 +986,10 @@ main(int argc, char **argv)
 				out_filetype = "tab";
 			}
 			break;
+		case FASTA_OUTPUT_OPTION:
+			oparams.fmt = READ_FORMAT_FASTA;
+			out_filetype = "fasta";
+			break;
 		case 'o':
 			prefix = optarg;
 			break;
@@ -1109,6 +1122,9 @@ main(int argc, char **argv)
 
 	if (num_combiner_threads == 0)
 		num_combiner_threads = get_default_num_threads();
+
+	if (oparams.fmt == READ_FORMAT_FASTA && out_ctype == OUT_COMPRESSION_GZIP)
+		out_ctype = OUT_COMPRESSION_GZIP_FAST;
 
 	argc -= optind;
 	argv += optind;

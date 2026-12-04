@@ -244,6 +244,71 @@ void run(const std::string &executable, const std::vector<std::string> &argument
     throw;
   }
 }
+void run_parallel(const std::string &executable, size_t command_count, size_t parallelism,
+                  const std::function<LoggedCommand(size_t, size_t)> &make_command) {
+  if (!parallelism) throw Error("Parallel process limit must be positive");
+  struct Slot { pid_t pid; std::string log_path; };
+  std::vector<Slot> active(std::min(parallelism, command_count));
+  size_t next = 0, finished = 0;
+  try {
+    while (finished < command_count) {
+      if (interrupted) throw Error("Interrupted");
+      bool progress = false;
+      for (size_t i = 0; i < active.size(); ++i) {
+        auto &slot = active[i];
+        if (slot.pid) {
+          int status;
+          const pid_t reaped = waitpid(slot.pid, &status, WNOHANG);
+          if (reaped < 0 && errno != EINTR) throw Error("Cannot wait for parallel subprocess");
+          if (reaped <= 0) continue;
+          slot.pid = 0;
+          if (!WIFEXITED(status) || WEXITSTATUS(status))
+            throw Error("Parallel subprocess failed; see " + slot.log_path);
+          ++finished;
+          progress = true;
+        }
+        if (next == command_count || interrupted) continue;
+        auto command = make_command(next, i);
+        slot.log_path = command.log_path;
+        std::vector<char *> argv{const_cast<char *>(executable.c_str())};
+        for (const auto &arg : command.arguments) argv.push_back(const_cast<char *>(arg.c_str()));
+        argv.push_back(nullptr);
+        const pid_t pid = fork();
+        if (pid < 0) throw Error("Cannot fork parallel subprocess");
+        if (!pid) {
+          setpgid(0, 0);
+          signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+          const int log = open(command.log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+          if (log < 0 || dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) _exit(126);
+          if (log > STDERR_FILENO) close(log);
+          setenv("MEGAHIT_HUMAN_READABLE_OUTPUT", "0", 1);
+          execv(executable.c_str(), argv.data());
+          _exit(127);
+        }
+        setpgid(pid, pid);
+        slot.pid = pid;
+        ++next;
+        progress = true;
+      }
+      if (!progress) usleep(10000);
+    }
+    if (interrupted) throw Error("Interrupted");
+  } catch (...) {
+    for (const auto &slot : active) if (slot.pid) kill(-slot.pid, SIGTERM);
+    for (const auto &slot : active) if (slot.pid)
+      while (waitpid(slot.pid, nullptr, 0) < 0 && errno == EINTR) {}
+    throw;
+  }
+}
+bool gzip_has_content(const std::string &path) {
+  gzFile input = gzopen(path.c_str(), "rb");
+  if (!input) throw Error("Cannot open gzip output " + path);
+  char base;
+  const int bytes = gzread(input, &base, 1);
+  const int result = gzclose(input);
+  if (bytes < 0 || result != Z_OK) throw Error("Cannot read gzip output " + path);
+  return bytes != 0;
+}
 void decompress(const std::string &source, const std::string &output) {
   int destination = open(output.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
   if (destination < 0) throw Error(failure("Cannot open decompression output", output));

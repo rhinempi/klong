@@ -67,6 +67,16 @@ lists merged exports for provenance, including empty ones. Consensus does not ad
 the original `-r` libraries. All FLASH-derived binary libraries are marked single-end.
 These exports/manifests survive normal cleanup, including with custom scratch.
 
+With multiple paired libraries, FLASH runs independent jobs concurrently. One
+interleaved input is a job, and two separate mates form one job. The driver
+divides `-t` FLASH workers across concurrent jobs, reserving at least
+`--flash-min-workers` workers per job (default: 2), and queues the rest. For
+example, `-t 14` runs up to seven jobs. If `-t` is below the minimum, one
+job runs at a time with the available workers. Concurrent jobs write gzip FASTA
+directly to avoid spooling all the raw FASTQ outputs at once. Manifests keep the
+original library order. Single-job runs and runs with bzip2 input use the existing
+serial preprocessing path.
+
 Separate and interleaved paired FASTQ, gzip, and bzip2 input are supported.
 `--no-merge-pairs` retains the original mate-based library behavior and disables
 FLASH-based consensus. Use it for paired FASTA, which FLASH does not support.

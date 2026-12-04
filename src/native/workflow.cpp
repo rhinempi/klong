@@ -61,7 +61,7 @@ struct Options {
   int min_contig_len = 200, k_min = 21, k_max = 141, k_step = 10, min_count = 2,
       max_tip_len = -1, bubble_level = 2, merge_len = 20, prune_level = 2,
       num_cpu_threads = 0, cleaning_rounds = 5, mem_flag = 1,
-      flash_min_overlap = 10, flash_max_overlap = 65, flash_phred_offset = 33;
+      flash_min_overlap = 10, flash_max_overlap = 65, flash_phred_offset = 33, flash_min_workers = 2;
   bool test_mode = false, continue_mode = false, force_overwrite = false,
        auto_k = true, set_list_by_min_max_step = false, no_mercy = false,
        no_local = false, keep_tmp_files = false, kmin_1pass = false,
@@ -84,7 +84,7 @@ struct Options {
       memory, merge_similar, prune_depth, disconnect_ratio, low_local_ratio,
       flash_max_mismatch_density, min_contig_len, k_min, k_max, k_step, min_count,
       max_tip_len, bubble_level, merge_len, prune_level, num_cpu_threads, cleaning_rounds,
-      mem_flag, flash_min_overlap, flash_max_overlap, flash_phred_offset, test_mode,
+      mem_flag, flash_min_overlap, flash_max_overlap, flash_phred_offset, flash_min_workers, test_mode,
       auto_k, set_list_by_min_max_step, no_mercy, no_local, keep_tmp_files, kmin_1pass,
       debug_assembly, merge_pairs, verbose, hw_accel, k_list, reduction_k_list, extension_k_list,
       flanking_k_list, legacy_k_list, reduction_k_list_set, flanking_k_list_set,
@@ -100,6 +100,7 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   -r, --read FILES             Single-end libraries
   --merge-pairs                Merge paired FASTQ before binary-library creation [on]
   --no-merge-pairs             Use original mates without FLASH (also for paired FASTA)
+  --flash-min-workers N        Minimum FLASH workers per library, capped by -t [2]
   --flash-min-overlap N        Minimum overlap [10]
   --flash-max-overlap N        Overlap scoring length [65]
   --flash-max-mismatch-density X  Mismatch density [0.25]
@@ -196,6 +197,7 @@ Options parse(int argc, char **argv) {
     else if (key == "--min-contig-len") opt.min_contig_len = integer(value());
     else if (key == "--min-count") opt.min_count = integer(value());
     else if (key == "--mem-flag") opt.mem_flag = integer(value());
+    else if (key == "--flash-min-workers") opt.flash_min_workers = integer(value());
     else if (key == "--flash-min-overlap") opt.flash_min_overlap = integer(value());
     else if (key == "--flash-max-overlap") opt.flash_max_overlap = integer(value());
     else if (key == "--flash-max-mismatch-density") opt.flash_max_mismatch_density = real(value());
@@ -443,6 +445,7 @@ class Driver {
         opt.cleaning_rounds <= 0) throw Error("Invalid assembly cleaning parameters");
     opt.bubble_level = std::max(0, std::min(2, opt.bubble_level));
     if (opt.prune_depth < 0 && opt.prune_level < 3) opt.prune_depth = opt.min_count;
+    if (opt.flash_min_workers < 1) throw Error("--flash-min-workers must be at least 1");
     if (opt.flash_min_overlap < 1 || opt.flash_max_overlap < opt.flash_min_overlap ||
         opt.flash_max_mismatch_density < 0 || opt.flash_max_mismatch_density > 1 ||
         (opt.flash_phred_offset != 33 && opt.flash_phred_offset != 64)) throw Error("Invalid FLASH parameters");
@@ -612,33 +615,77 @@ class Driver {
     std::string directory = opt.out_dir + "/tmp/flash"; mkdirs(directory);
     std::string manifest = directory + "/merged.json";
     std::string assembly_manifest = directory + "/assembly_inputs.json";
-    size_t libraries = opt.pe1.size() + opt.pe12.size();
+    const size_t libraries = opt.pe1.size() + opt.pe12.size();
+    const auto unmerged_output = [&](size_t i, int mate) {
+      return directory + "/library." + number(i) + ".unmerged." + number(mate) + ".fa.gz";
+    };
+    const auto library_inputs = [&](size_t i) {
+      return i >= opt.pe1.size() ? Args{opt.pe12[i - opt.pe1.size()]} : Args{opt.pe1[i], opt.pe2[i]};
+    };
+    const auto flash_args = [&](size_t i, int threads, const std::string &work, const Args &inputs, bool direct_fasta) {
+      Args args{"flash", "-t", number(threads), "-m", number(opt.flash_min_overlap),
+                "-M", number(opt.flash_max_overlap), "-x", number(opt.flash_max_mismatch_density),
+                "-p", number(opt.flash_phred_offset), "-d", work, "-o", "library." + number(i)};
+      if (inputs.size() == 1) args.push_back("--interleaved-input");
+      if (direct_fasta) args.insert(args.end(), {"--fasta-output", "-z"});
+      args.insert(args.end(), inputs.begin(), inputs.end());
+      return args;
+    };
     Args outputs;
     for (size_t i = 0; i < libraries; ++i) outputs.push_back(directory + "/library." + number(i) + ".merged.fa.gz");
     Args expected = outputs; expected.push_back(manifest); expected.push_back(assembly_manifest);
     for (size_t i = 0; i < libraries; ++i)
       for (int mate = 1; mate <= 2; ++mate)
-        expected.push_back(directory + "/library." + number(i) + ".unmerged." + number(mate) + ".fa.gz");
+        expected.push_back(unmerged_output(i, mate));
     checkpoint("flash-assembly-inputs-v2", expected, [&]() {
       remove_file(manifest);
       remove_file(assembly_manifest);
       Args assembly_inputs;
-      for (size_t i = 0; i < libraries; ++i) {
+      const auto has_bzip2 = [](const Args &files) {
+        return std::any_of(files.begin(), files.end(), [](const std::string &file) { return ends_with(file, ".bz2"); });
+      };
+      const size_t jobs = std::min(libraries, static_cast<size_t>(std::max(1, opt.num_cpu_threads / opt.flash_min_workers)));
+      const bool serial_bzip2 = jobs > 1 && (has_bzip2(opt.pe1) || has_bzip2(opt.pe2) || has_bzip2(opt.pe12));
+      if (serial_bzip2) log("FLASH: using serial library processing for bzip2 input");
+      if (jobs > 1 && !serial_bzip2) {
+        const auto work = temporary_directory(directory + "/parallel-");
+        try {
+          log("FLASH: " + number(libraries) + " paired libraries, " + number(jobs) + " concurrent jobs");
+          run_parallel(executable, libraries, jobs, [&](size_t i, size_t slot) {
+            // Replacements inherit the slot's worker budget, even if jobs finish out of order.
+            const int threads = opt.num_cpu_threads / jobs + (slot < opt.num_cpu_threads % jobs);
+            const auto job_log = directory + "/library." + number(i) + ".flash.log";
+            Args args = flash_args(i, threads, work, library_inputs(i), true);
+            args.insert(args.begin(), "--core");
+            log("Merge paired-end library " + number(i) + " with FLASH (" + number(threads) + " threads)");
+            log("command " + executable + " " + Json(args).dump(), false);
+            return LoggedCommand{std::move(args), job_log};
+          });
+          for (size_t i = 0; i < libraries; ++i) {
+            const auto prefix = work + "/library." + number(i);
+            auto publish = [&](const std::string &suffix, const std::string &target) {
+              const auto source = prefix + suffix;
+              if (gzip_has_content(source)) assembly_inputs.push_back(target);
+              replace(source, target);
+            };
+            publish(".extendedFrags.fasta.gz", outputs[i]);
+            log("Merged FASTA: " + outputs[i]);
+            for (int mate = 1; mate <= 2; ++mate)
+              publish(".notCombined_" + number(mate) + ".fasta.gz", unmerged_output(i, mate));
+          }
+          remove_tree(work);
+        } catch (...) { remove_tree(work); throw; }
+      } else for (size_t i = 0; i < libraries; ++i) {
         std::string work = temporary_directory(opt.temp_dir + "/flash-");
         try {
-          bool interleaved = i >= opt.pe1.size();
-          Args inputs = interleaved ? Args{opt.pe12[i - opt.pe1.size()]} : Args{opt.pe1[i], opt.pe2[i]};
+          Args inputs = library_inputs(i);
           for (size_t j = 0; j < inputs.size(); ++j) if (ends_with(inputs[j], ".bz2")) {
             std::string unpacked = work + "/input." + number(j) + ".fastq";
             decompress(inputs[j], unpacked); inputs[j] = unpacked;
           }
           std::string prefix = "library." + number(i);
-          Args args{"flash", "-t", number(opt.num_cpu_threads), "-m", number(opt.flash_min_overlap),
-                    "-M", number(opt.flash_max_overlap), "-x", number(opt.flash_max_mismatch_density),
-                    "-p", number(opt.flash_phred_offset), "-d", work, "-o", prefix};
-          if (interleaved) args.push_back("--interleaved-input");
-          args.insert(args.end(), inputs.begin(), inputs.end());
-          core(args, "Merge paired-end library " + number(i) + " with FLASH", true);
+          core(flash_args(i, opt.num_cpu_threads, work, inputs, false),
+               "Merge paired-end library " + number(i) + " with FLASH", true);
           auto begin = std::chrono::steady_clock::now();
           auto export_reads = [&](const std::string &source, const std::string &target) {
             try {
@@ -654,7 +701,7 @@ class Driver {
               std::chrono::steady_clock::now() - begin).count()) + " seconds)");
           for (int mate = 1; mate <= 2; ++mate)
             export_reads(work + "/" + prefix + ".notCombined_" + number(mate) + ".fastq",
-                         directory + "/" + prefix + ".unmerged." + number(mate) + ".fa.gz");
+                         unmerged_output(i, mate));
           remove_tree(work);
         } catch (...) { remove_file(outputs[i] + ".tmp"); remove_tree(work); throw; }
       }

@@ -40,6 +40,13 @@ void read_fasta(const std::string &path,
 void run(const std::string &executable, const std::vector<std::string> &arguments,
          const std::function<void(const std::string &)> &stderr_line,
          const std::string &stdout_path = "");
+struct LoggedCommand {
+  std::vector<std::string> arguments;
+  std::string log_path;
+};
+void run_parallel(const std::string &executable, size_t command_count, size_t parallelism,
+                  const std::function<LoggedCommand(size_t command_index, size_t slot_index)> &make_command);
+bool gzip_has_content(const std::string &path);
 void install_signals();
 extern const unsigned char bundled_pigz[];
 extern const size_t bundled_pigz_size;

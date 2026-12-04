@@ -588,6 +588,14 @@ output_gzfile_open(const char *path, const char *filter_prog,
 	return xgzopen(path, "wb");
 }
 
+static void *
+output_gzfile_fast_open(const char *path, const char *filter_prog,
+                        const char *filter_prog_args)
+{
+	assert(filter_prog == NULL);
+	return xgzopen(path, "wb1");
+}
+
 struct output_stream_operations {
 	/* Open the specified file for writing, possibly filtering the data
 	 * through a filter program.  Must return the open file handle,
@@ -624,6 +632,12 @@ static const struct output_stream_operations gzfile_output_stream_ops = {
 	.close = xgzclose,
 };
 
+static const struct output_stream_operations gzfile_fast_output_stream_ops = {
+	.open  = output_gzfile_fast_open,
+	.write = xgzwrite,
+	.close = xgzclose,
+};
+
 struct output_stream {
 	const struct output_stream_operations *ops;
 	void *fp;
@@ -647,6 +661,9 @@ select_output_stream_ops(enum out_compression_type ctype, bool have_filter_prog)
 	case OUT_COMPRESSION_GZIP:
 		assert(!have_filter_prog);
 		return &gzfile_output_stream_ops;
+	case OUT_COMPRESSION_GZIP_FAST:
+		assert(!have_filter_prog);
+		return &gzfile_fast_output_stream_ops;
 	default:
 		assert(0);
 		return NULL;

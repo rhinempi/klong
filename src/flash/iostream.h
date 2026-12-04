@@ -31,6 +31,7 @@ struct output_stream;
 enum out_compression_type {
 	OUT_COMPRESSION_NONE,
 	OUT_COMPRESSION_GZIP,
+	OUT_COMPRESSION_GZIP_FAST,
 };
 
 extern struct output_stream *

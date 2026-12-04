@@ -12,6 +12,7 @@ struct read_format_params {
 	enum {
 		READ_FORMAT_FASTQ,
 		READ_FORMAT_TAB_DELIMITED,
+		READ_FORMAT_FASTA,
 	} fmt;
 	int phred_offset;
 };
