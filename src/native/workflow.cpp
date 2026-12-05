@@ -107,10 +107,10 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   --flash-phred-offset N       Quality offset, 33 or 64 [33]
 
 Assembly:
-  --reduction-k-list LIST      [21,29,39,59]
+  --reduction-k-list LIST      [61]
   --reduction-end-anchors      Opt into anchors in descending reduction [off by default]
-  --extension-k-list LIST      Run separate cut-out rounds before full-contig flanking [off]
-  --flanking-k-list LIST       [21,31,41,61,81,101,141]
+  --extension-k-list LIST      Separate cut-out rounds [21,31,41 with the default schedule]
+  --flanking-k-list LIST       [81,101,121,141]; k81 skips alignment and consensus
   --flanking-consensus-only    Skip iterative read edges in extension and flanking [default]
   --flanking-read-edges        Include iterative read edges in extension and flanking
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
@@ -276,6 +276,16 @@ struct EarlyTerminate { int k; };
 
 class Driver {
   enum class Phase { Reduction, Extension, Flanking };
+  static bool skip_consensus(Phase target_phase, int k) {
+    return target_phase == Phase::Flanking && k == 81;
+  }
+  bool use_consensus(Phase target_phase, int k) const {
+    return !opt.no_local && !skip_consensus(target_phase, k);
+  }
+  static std::string graph_checkpoint(std::string name, Phase target_phase, int k) {
+    if (skip_consensus(target_phase, k)) name += "-without-consensus";
+    return name;
+  }
   Options opt;
   std::string executable, runtime_directory, input_workspace, pigz;
   std::ofstream logfile;
@@ -395,10 +405,13 @@ class Driver {
     if (opt.reduction_k_list.empty()) {
       if (opt.legacy_k_list) {
         for (int k : opt.k_list) if (k <= 60) opt.reduction_k_list.push_back(k);
-      } else opt.reduction_k_list = {21,29,39,59};
+      } else opt.reduction_k_list = {61};
     }
     if (opt.flanking_k_list.empty())
-      opt.flanking_k_list = opt.legacy_k_list ? opt.k_list : std::vector<int>{21,31,41,61,81,101,141};
+      opt.flanking_k_list = opt.legacy_k_list ? opt.k_list : std::vector<int>{81,101,121,141};
+    if (!opt.continue_mode && !opt.legacy_k_list && !opt.reduction_k_list_set && !opt.flanking_k_list_set &&
+        opt.extension_k_list.empty() && !opt.flanking_end_anchors && !opt.flanking_stitched_anchors)
+      opt.extension_k_list = {21,31,41};
     auto check_list = [&](const std::vector<int> &list, const std::string &name, int max_step) {
       for (size_t i = 0; i < list.size(); ++i) {
         int k = list[i];
@@ -797,7 +810,8 @@ class Driver {
   }
   void graph_sequences(int k, int from) {
     std::string output = graph(k);
-    checkpoint("sequence-graph-k" + number(k), {output + ".sdbg_info"}, [&]() {
+    const auto key = "sequence-graph-k" + number(k);
+    checkpoint(from ? graph_checkpoint(key, Phase::Flanking, k) : key, {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(k, output, from);
       args.insert(args.end(), common.begin(), common.end());
       uint64_t bases = 0;
@@ -811,7 +825,7 @@ class Driver {
         std::string prefix = contig(from);
         for (const auto &input : std::vector<std::pair<std::string, std::string>>{
              {"--addi_contig", ".addi.fa"}, {"--local_contig", ".local.fa"}}) {
-          if (input.first == "--local_contig" && opt.no_local) continue;
+          if (input.first == "--local_contig" && !use_consensus(Phase::Flanking, k)) continue;
           if (exists(prefix + input.second)) { args.insert(args.end(), {input.first, prefix + input.second}); bases += size(prefix + input.second); }
         }
         if (exists(prefix + ".contigs.fa")) {
@@ -970,13 +984,13 @@ class Driver {
   }
   void seed(int source_k, const std::string &source) {
     int k = opt.flanking_k_list.front(); std::string output = graph(k);
-    checkpoint("seed-from-k" + number(source_k), {output + ".sdbg_info"}, [&]() {
+    checkpoint(graph_checkpoint("seed-from-k" + number(source_k), Phase::Flanking, k), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(k, output, source_k);
       args.insert(args.end(), common.begin(), common.end());
       args.insert(args.end(), {"--contig", source + ".contigs.fa", "--bubble", source + ".bubble_seq.fa"});
       for (const auto &input : std::vector<std::pair<std::string, std::string>>{
            {"--addi_contig", ".addi.fa"}, {"--local_contig", ".local.fa"}}) {
-        if (input.first == "--local_contig" && opt.no_local) continue;
+        if (input.first == "--local_contig" && !use_consensus(Phase::Flanking, k)) continue;
         if (exists(source + input.second)) args.insert(args.end(), {input.first, source + input.second});
       }
       core(args, "Seed flanking k = " + number(k) + " from k = " + number(source_k) + " contigs");
@@ -1001,6 +1015,7 @@ class Driver {
   void cut_out_transition(int from, int to, const std::string &source, bool seeding,
                           Args &earlier_assemblies, CutOutStage stage) {
     const bool follow_pool = stage == CutOutStage::Whole;
+    const bool with_consensus = use_consensus(assembly_phase, to);
     const std::string output = graph(to), original = source + ".contigs.fa";
     const std::string transition = "k" + number(from) + "-to-k" + number(to);
     std::string backbone, local_input;
@@ -1012,18 +1027,18 @@ class Driver {
         log("Pool " + number(total) + " full contigs from " + number(earlier_assemblies.size() + 1) +
             " assemblies for flanking k = " + number(to));
       });
-      if (!opt.no_local) {
+      if (with_consensus) {
         local_input = combined + ".local.fa";
         consensus_local(from, to, backbone, ends(to), local_input, "cut-out-pool-");
       }
     } else if (follow_pool) {
       backbone = original;
-      if (!opt.no_local) {
+      if (with_consensus) {
         local_input = source + ".local.fa";
         consensus_local(from, to, backbone, ends(to), local_input, "cut-out-last-");
       }
     } else {
-      if (!opt.no_local) {
+      if (with_consensus) {
         local_input = source + ".local.fa";
         const auto k = "k" + number(from);
         const auto reference = seeding ? opt.out_dir + "/tmp/" + k + "/" + k + ".contig_ends.fa" : ends(from);
@@ -1042,7 +1057,8 @@ class Driver {
     const bool with_iterative_edges = !seeding && !opt.flanking_consensus_only;
     if (with_iterative_edges)
       iterate(from, to, backbone, "", follow_pool ? "iterate-cut-out-last-k" : "iterate-cut-out-k");
-    checkpoint((follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition, {output + ".sdbg_info"}, [&]() {
+    const auto key = (follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
+    checkpoint(graph_checkpoint(key, assembly_phase, to), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"};
       auto common = graph_options(to, output, from);
       args.insert(args.end(), common.begin(), common.end());
@@ -1101,7 +1117,7 @@ class Driver {
     const std::string original = source + ".contigs.fa";
     const std::string anchors = output + ".anchors.fa", no_bubbles = output + ".anchors.bubble.fa";
     const std::string outward = output + ".outward.fa", raw = output + ".anchor-unitigs";
-    const bool with_consensus = !reducing && !opt.no_local;
+    const bool with_consensus = !reducing && use_consensus(Phase::Flanking, to);
     const bool with_iterative_edges = stage == AnchorStage::FlankingIteration && !opt.flanking_consensus_only;
     Args inputs{anchors, anchors + ".info"};
     if (with_iterative_edges) inputs.push_back(no_bubbles);
@@ -1115,7 +1131,8 @@ class Driver {
           (reducing ? "reduction" : "flanking") + " k = " + number(to));
     });
     if (with_iterative_edges) iterate(from, to, anchors, no_bubbles, "iterate-anchors-k");
-    checkpoint("anchor-graph-k" + number(to), {output + ".sdbg_info"}, [&]() {
+    checkpoint(graph_checkpoint("anchor-graph-k" + number(to), reducing ? Phase::Reduction : Phase::Flanking, to),
+               {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(to, output, from);
       args.insert(args.end(), common.begin(), common.end());
       args.insert(args.end(), {"--contig", anchors});
@@ -1225,6 +1242,8 @@ class Driver {
     log("Reduction k list: " + Json(opt.reduction_k_list).dump());
     if (!opt.extension_k_list.empty()) log("Extension k list: " + Json(opt.extension_k_list).dump());
     log("Flanking k list: " + Json(opt.flanking_k_list).dump());
+    for (int k : opt.flanking_k_list)
+      if (skip_consensus(Phase::Flanking, k)) log("Skip alignment and consensus for flanking k = " + number(k));
     if (opt.flanking_consensus_only)
       log("Flanking consensus-only mode: retained contigs and consensus; no iterative read-derived edges");
     try {
@@ -1279,7 +1298,8 @@ class Driver {
       } else {
         Args earlier_flanking_assemblies;
         if (!reduction.empty()) {
-          if (!opt.no_local && !opt.flanking_end_anchors) local(current, opt.flanking_k_list.front());
+          if (!opt.flanking_end_anchors && use_consensus(Phase::Flanking, opt.flanking_k_list.front()))
+            local(current, opt.flanking_k_list.front());
           const auto source = contig(current);
           const int source_k = current;
           assembly_phase = Phase::Flanking;
@@ -1294,7 +1314,7 @@ class Driver {
           if (opt.flanking_end_anchors) {
             flanking_cut_out(current, next, contig(current), false, earlier_flanking_assemblies);
           } else {
-            if (!opt.no_local) local(current, next);
+            if (use_consensus(Phase::Flanking, next)) local(current, next);
             if (opt.flanking_stitched_anchors)
               anchor_transition(current, next, contig(current), AnchorStage::FlankingIteration);
             else {

@@ -88,29 +88,32 @@ remain completed on `--continue`; use a fresh output directory to rebuild them.
 
 ## Workflow And Resume
 
-Reduction/merge defaults to `21,29,39,59`; consensus flanking defaults to
-`21,31,41,61,81,101,141`. Set them independently:
+The default schedule is reduction at `61`, cut-out extension at `21,31,41`,
+and flanking at `81,101,121,141`. This is equivalent to:
 
 ```sh
 megahit -1 R1.fq.gz -2 R2.fq.gz --merge-pairs -o output \
-  --reduction-k-list 21,29,39,59 \
-  --flanking-k-list 21,31,41,61,81,101,141
+  --reduction-k-list 61 --extension-k-list 21,31,41 \
+  --flanking-k-list 81,101,121,141
 ```
 
 Each list must be strictly increasing, with odd values in [15,255]. Adjacent
 reduction steps may be at most 28; flanking steps may be at most 40. Explicit
 reduction lists are not restricted to k<=60. The lists are supplied in ascending
 order; the reduction phase assembles them in descending order. The resulting
-smallest-k assembly and its consensus extensions seed a fresh graph at the first
-flanking k, which may differ from the first reduction k. The same 290-base end extraction, Minimap2
-parameters, extended-only consensus local files, and binary edge formats are used.
+smallest-k assembly seeds the next phase. Flanking at k81 skips read mapping and
+consensus, so the default k81 graph uses only the pooled reduction and extension
+contigs. Extension rounds and flanking targets other than k81 still use the same
+290-base end extraction, Minimap2 parameters, and extended-only consensus local files.
 Final contigs are filtered and merged in C++ without shell pipelines.
 
 For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and presets retain their
 shared-list behavior: reduction uses entries <=60 and flanking uses the full list.
-A phase-specific list overrides that phase regardless of CLI option order.
+A phase-specific list overrides that phase regardless of CLI option order. When
+choosing a custom schedule or an explicit flanking anchor mode, include
+`--extension-k-list` to run a separate extension phase; omitting it skips extension.
 Explicit phase lists and the new defaults are not shortened based on read length.
-Both lists are saved in `options.json`; continuation restores them. Older native
+All three lists are saved in `options.json`; continuation restores them. Older native
 runs without these fields retain their historical shared-list behavior.
 
 ### Experimental End Anchors
@@ -135,8 +138,8 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
 The extension rounds use separate 290 nt ends for long contigs and whole
 contigs of 580 nt or less. The first flanking k pools the full reduction
 seed and all extension assemblies. Each subsequent flanking k uses the
-preceding flanking assembly in full. Each transition builds fresh consensus
-from its full source assembly or pool. The k lists can overlap or restart at
+preceding flanking assembly in full. Each transition except flanking k81 builds
+fresh consensus from its full source assembly or pool. The k lists can overlap or restart at
 a smaller k; extension has separate `intermediate_contigs/extension/` and
 `tmp/extension/` directories. The flag does not require
 `--flanking-end-anchors` and cannot be combined with

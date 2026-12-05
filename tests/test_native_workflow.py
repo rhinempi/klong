@@ -416,34 +416,61 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_default_phase_k_lists_and_resume(self):
         output = self.assemble('default phase lists', k_list=None)
         options = json.loads((output / 'options.json').read_text())
-        self.assertEqual(options['reduction_k_list'], [21, 29, 39, 59])
-        self.assertEqual(options['flanking_k_list'], [21, 31, 41, 61, 81, 101, 141])
-        self.assertFalse(options['flanking_end_anchors'])
+        self.assertEqual(options['reduction_k_list'], [61])
+        self.assertEqual(options['extension_k_list'], [21, 31, 41])
+        self.assertEqual(options['flanking_k_list'], [81, 101, 121, 141])
         self.assertFalse(options['reduction_end_anchors'])
         log = (output / 'log').read_text()
-        self.assertIn('Reduction k list: [21,29,39,59]', log)
-        self.assertIn('Flanking k list: [21,31,41,61,81,101,141]', log)
+        self.assertIn('Reduction k list: [61]', log)
+        self.assertIn('Extension k list: [21,31,41]', log)
+        self.assertIn('Flanking k list: [81,101,121,141]', log)
+        self.assertIn('Skip alignment and consensus for flanking k = 81', log)
         self.assertFalse(list((output / 'intermediate_contigs').rglob('*.anchor-threaded.fa')))
         self.assertFalse(list((output / 'intermediate_contigs').rglob('*.anchor-graph-paths.tsv')))
         commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                     if 'command ' in line and '["--core"' in line]
         graphs = [args for args in commands if args[1] == 'seq2sdbg'
                   and '/flanking/' in args[args.index('--output_prefix') + 1]]
-        self.assertTrue(graphs)
-        full_inputs = [output / 'intermediate_contigs/k21.contigs.fa']
-        full_inputs += [output / f'intermediate_contigs/flanking/k{k}.contigs.fa'
-                        for k in options['flanking_k_list'][:-1]]
+        self.assertEqual([int(args[args.index('-k') + 1]) for args in graphs], options['flanking_k_list'])
+        flanking = output / 'intermediate_contigs/flanking'
+        full_inputs = [flanking / 'k81.last-assembly.contigs.fa']
+        full_inputs += [flanking / f'k{k}.contigs.fa' for k in options['flanking_k_list'][:-1]]
         self.assertEqual([args[args.index('--contig') + 1] for args in graphs],
-                         list(map(str, full_inputs[:len(graphs)])))
+                         list(map(str, full_inputs)))
+        self.assertEqual(['--local_contig' in args for args in graphs], [False, True, True, True])
+        expected_references = [output / 'tmp/k61/k61.contig_ends.fa']
+        expected_references += [output / f'tmp/extension/k{k}/k{k}.contig_ends.fa' for k in (21, 31)]
+        expected_references += [output / f'tmp/flanking/k{k}/k{k}.contig_ends.fa' for k in (101, 121, 141)]
+        mappings = [args for args in commands if args[1] == 'minimap2']
+        self.assertEqual([args[args.index('-o') + 2] for args in mappings], list(map(str, expected_references)))
+        self.assertEqual(len([args for args in commands if args[1] == 'endconsensus']), 6)
+        self.assertFalse((output / 'tmp/flanking/k81/flank_mapping').exists())
+        self.assertFalse((flanking / 'k81.last-assembly.local.fa').exists())
+
+        # A pre-skip k81 checkpoint must not silently reuse a graph made with local.fa.
+        state_path = output / 'checkpoints.native.json'
+        state = json.loads(state_path.read_text())
+        old_key = 'flanking/cut-out-graph-k41-to-k81'
+        new_key = old_key + '-without-consensus'
+        state[old_key] = state.pop(new_key)
+        state_path.write_text(json.dumps(state))
+        (flanking / 'k81.last-assembly.local.fa').write_text('stale consensus data\n')
         final = output / 'final.contigs.fa'
         before = final.read_bytes()
         final.unlink()
         (output / 'done').unlink()
         self.invoke(['--continue', '-o', output])
         self.assertEqual(final.read_bytes(), before)
+        state = json.loads(state_path.read_text())
+        self.assertIn(new_key, state)
+        self.assertNotIn(old_key, state)
+        resumed = (output / 'log').read_text()[len(log):]
+        self.assertIn('Build cut-out flanking graph for k = 81', resumed)
+        self.assertNotIn('Consensus local contigs for k = 41 -> 81', resumed)
 
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
-        output = self.assemble('consensus only flanking', k_list=None)
+        output = self.assemble('consensus only flanking', k_list=None, extra=[
+            '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,101,141'])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['flanking_consensus_only'])
         def verify_commands():
@@ -460,7 +487,7 @@ class NativeWorkflowTest(unittest.TestCase):
                 source = (output / 'intermediate_contigs/k21.contigs.fa' if i == 0 else
                           output / f"intermediate_contigs/flanking/k{options['flanking_k_list'][i - 1]}.contigs.fa")
                 self.assertEqual(args[args.index('--contig') + 1], str(source))
-                self.assertIn('--local_contig', args)
+                self.assertEqual('--local_contig' in args, options['flanking_k_list'][i] != 81)
             self.assertTrue(any(args[args.index('-k') + 1] == '141' for args in graphs))
         verify_commands()
         self.assertFalse(list((output / 'tmp/flanking').rglob('*.edges.*')))
@@ -1274,13 +1301,17 @@ class NativeWorkflowTest(unittest.TestCase):
                     log = (output / 'log').read_text()
                     self.assertIn(f'Consensus local contigs for k = 31 -> {target}', log)
                     self.assertIn('Consensus local contigs for k = 21 -> 31', log)
-                    self.assertIn(f'Consensus local contigs for k = {target} -> 81', log)
+                    self.assertNotIn(f'Consensus local contigs for k = {target} -> 81', log)
 
                     commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                                 if 'command ' in line and '["--core"' in line]
                     graphs = [args for args in commands if args[1] == 'seq2sdbg'
                               and args[args.index('--output_prefix') + 1] == str(output / f'tmp/flanking/k{target}/{target}')]
                     self.assertTrue(graphs)
+                    graphs_81 = [args for args in commands if args[1] == 'seq2sdbg'
+                                 and args[args.index('--output_prefix') + 1] == str(output / 'tmp/flanking/k81/81')]
+                    self.assertTrue(graphs_81)
+                    self.assertTrue(all('--local_contig' not in args for args in graphs_81))
                     backbone = (f'tmp/flanking/k{target}/{target}.anchors.fa' if anchored else
                                 'intermediate_contigs/flanking/k31.contigs.fa')
                     local_input = output / f'tmp/flanking/k{target}/{target}.outward.fa' if anchored else local

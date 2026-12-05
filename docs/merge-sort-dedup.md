@@ -5,7 +5,7 @@ The current [native workflow](native-executable.md) uses exact sorting for
 `--merge-sort-memory` still controls reduced-edge sort buffers.
 
 The previous forward-only workflow deferred intermediate merge deduplication until after
-reduction. With the default 21,29,39,59 list, `k29/merged_edges` and
+reduction. With a 21,29,39,59 reduction list, `k29/merged_edges` and
 `k39/merged_edges` retain duplicates without Bloom filtering or sorting. Only
 surviving records enter an exact external sorter and are written directly to
 `kN/reduced_edges` before graph construction. Reverse complements share one
