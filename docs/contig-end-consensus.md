@@ -5,47 +5,47 @@ The production workflow is now native C++ and does not require Python. See
 Python driver remains in the source tree only for regression comparison;
 its numbered checkpoints cannot be resumed by the native driver.
 
-After descending reduction assembly ends at k21 by default, its consensus
-local contigs, full contigs, bubbles, and additional contigs seed a fresh k21
-SdBG. This seed graph does not reuse first-pass reduced or read-counted edges. The flanking
-pass then assembles the full configured k-list, by default
-21,31,41,61,81,101,141. First-pass files remain unchanged.
+The default schedule assembles reduction k61, runs cut-out extension at
+k21, k31, and k41, then flanks at k81, k101, k121, and k141. The first
+entry in the flanking list skips read alignment and consensus. With extension
+enabled, that graph uses pooled full contigs from reduction and extension.
 
-At the handoff and every subsequent flanking transition, the consensus stage runs:
+During extension and after the first flanking graph, the consensus stage runs:
 
-1. Extract contig ends to `OUT_DIR/tmp/k21/k21.contig_ends.fa` for the default handoff.
+1. Extract contig ends from the graph's contig input or from the full
+   assembly before cutting out ends in the extension phase.
 2. Stream all merged and unmerged FLASH gzip FASTA exports listed in
    `assembly_inputs.json` through one Minimap2 invocation. The same index is
    reused for every query file. Parallel mapping workers retain only primary
    alignments with outward soft clips; rejected reads are not written to SAM.
 3. Build outward consensus extensions in native C++.
-4. Publish extended records as `intermediate_contigs/k21.local.fa` and its info file.
-5. At the handoff, build the flanking seed graph from the smallest reduction k's sequences. Thereafter,
-   build the next SdBG with the previous assembly and the new local-contig
+4. Publish extended records as the transition's `.local.fa` and `.info` file.
+5. Build the next SdBG with the previous assembly and the new local-contig
    input, following the configured flanking list. Iterative read edges are
    off by default; `--flanking-read-edges` enables them.
 
-Reduction contigs seed only the first flanking graph. Later graphs use the
-previous flanking assembly and consensus generated from it, even when the
-next flanking k equals a reduction k.
+In the default workflow, reduction contigs seed only the first flanking
+graph. Later graphs use the previous flanking assembly and consensus from
+it, even when the next flanking k equals a reduction k.
 
 With `--flanking-end-anchors`, rounds before the last two use separate 290 nt
 end fragments and full contigs of 580 nt or less as the backbone. The
 second-to-last round pools the preceding full assemblies as its backbone,
 and the final round uses only the assembly produced by the second-to-last
-round as its backbone. Each of the last two rounds maps reads to its own
-backbone's ends and uses only the resulting consensus as `.local.fa`.
+round as its backbone. Except for the first flanking round, these rounds map
+reads to their own backbone's ends and use only the resulting consensus as `.local.fa`.
 
 With `--extension-k-list`, the cut-out rounds run separately before
 flanking. The first flanking round uses the pool of full assemblies from
 extension and its reduction seed; later flanking rounds use the preceding
-flanking assembly in full. Each round's `.local.fa` is still consensus-only.
+flanking assembly in full. The first flanking graph has no `.local.fa` input;
+later flanking graphs use consensus-only `.local.fa` files.
 
-The handoff uses the paths shown above. The second pass uses
+Flanking uses
 `intermediate_contigs/flanking/kN.*` and `tmp/flanking/kN/` to avoid overwriting
-the first pass. Final contigs are merged from the second pass only. Exported
-contig ends, consensus files, and alignments survive normal scratch cleanup
-in both passes.
+reduction and extension outputs. Final contigs are merged from the flanking
+phase. Exported contig ends, consensus files, and alignments survive normal
+scratch cleanup.
 
 FLASH preprocessing is enabled by default and runs before binary-library
 construction. Merged sequences and both unmerged mates are used as single-end

@@ -124,11 +124,12 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(order, expected_order[:len(order)])
         self.assertGreaterEqual(len(order), 4)
         self.assertNotIn('--core","local"', log)
-        for phase, k in [('', 21), ('flanking/', 21), ('flanking/', 39), ('flanking/', 59)]:
-            local = output / ('intermediate_contigs/' + phase + 'k{}.local.fa'.format(k))
-            if k != 21 and phase and not local.exists():
+        self.assertFalse((output / 'intermediate_contigs/k21.local.fa').exists())
+        for k in (21, 39, 59):
+            local = output / f'intermediate_contigs/flanking/k{k}.local.fa'
+            if k != 21 and not local.exists():
                 continue
-            extended = output / ('tmp/' + phase + 'k{}/k{}.contig_ends.extended.fa'.format(k, k))
+            extended = output / f'tmp/flanking/k{k}/k{k}.contig_ends.extended.fa'
             self.assertEqual(local.read_bytes(), extended.read_bytes())
             self.assertEqual(Path(str(local) + '.info').read_bytes(), Path(str(extended) + '.info').read_bytes())
             self.assertTrue((extended.parent / 'flank_mapping/reads.sam').exists())
@@ -268,11 +269,12 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(list(fasta(exports / 'library.0.unmerged.2.fa.gz').values()), [unmerged[1]])
         info = (output / 'tmp/reads.lib.lib_info').read_text().splitlines()
         self.assertTrue(all(line.split()[-1] == '0' for line in info[2::2]))
-        mapping = json.loads((output / 'tmp/k21/flank_mapping/mapping.json').read_text())
+        directory = output / 'tmp/flanking/k21'
+        mapping = json.loads((directory / 'flank_mapping/mapping.json').read_text())
         self.assertEqual([entry['path'] for entry in mapping['configuration']['queries']], inputs)
-        self.assertEqual(mapping['outputs'], [str(output / 'tmp/k21/flank_mapping/reads.sam')])
+        self.assertEqual(mapping['outputs'], [str(directory / 'flank_mapping/reads.sam')])
         log = (output / 'log').read_text()
-        reference = str(output / 'tmp/k21/k21.contig_ends.fa')
+        reference = str(directory / 'k21.contig_ends.fa')
         commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                     if 'command ' in line and '["--core","minimap2"' in line and reference in line]
         self.assertEqual(len(commands), 1)
@@ -341,7 +343,7 @@ class NativeWorkflowTest(unittest.TestCase):
         inputs = json.loads((output / 'tmp/flash/assembly_inputs.json').read_text())
         self.assertEqual(len(inputs), 2)
         self.assertTrue(all('.unmerged.' in path for path in inputs))
-        mapping = json.loads((output / 'tmp/k21/flank_mapping/mapping.json').read_text())
+        mapping = json.loads((output / 'tmp/flanking/k21/flank_mapping/mapping.json').read_text())
         self.assertEqual([entry['path'] for entry in mapping['configuration']['queries']], inputs)
 
     def test_no_merge_pairs_preserves_original_mates(self):
@@ -468,6 +470,27 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('Build cut-out flanking graph for k = 81', resumed)
         self.assertNotIn('Consensus local contigs for k = 41 -> 81', resumed)
 
+    def test_skip_consensus_follows_first_flanking_k(self):
+        output = self.assemble('flanking starts at 71', k_list=None, extra=[
+            '--reduction-k-list', '61', '--extension-k-list', '21,31,41', '--flanking-k-list', '71,81,101'])
+        flanking = output / 'intermediate_contigs/flanking'
+        graph_dir = output / 'tmp/flanking'
+        self.assertFalse((graph_dir / 'k71/flank_mapping').exists())
+        self.assertFalse((flanking / 'k71.last-assembly.local.fa').exists())
+        self.assertTrue((graph_dir / 'k81/flank_mapping/consensus.json').exists())
+        self.assertTrue((flanking / 'k71.local.fa').exists())
+        log = (output / 'log').read_text()
+        self.assertIn('Skip alignment and consensus for flanking k = 71', log)
+        self.assertNotIn('Skip alignment and consensus for flanking k = 81', log)
+        self.assertIn('Consensus local contigs for k = 31 -> 41', log)
+        self.assertIn('Consensus local contigs for k = 71 -> 81', log)
+        self.assertIn('Consensus local contigs for k = 81 -> 101', log)
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core","seq2sdbg"' in line]
+        graphs = [args for args in commands if str(graph_dir) in args[args.index('--output_prefix') + 1]]
+        self.assertEqual([args[args.index('-k') + 1] for args in graphs], ['71', '81', '101'])
+        self.assertEqual(['--local_contig' in args for args in graphs], [False, True, True])
+
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
         output = self.assemble('consensus only flanking', k_list=None, extra=[
             '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,101,141'])
@@ -487,7 +510,7 @@ class NativeWorkflowTest(unittest.TestCase):
                 source = (output / 'intermediate_contigs/k21.contigs.fa' if i == 0 else
                           output / f"intermediate_contigs/flanking/k{options['flanking_k_list'][i - 1]}.contigs.fa")
                 self.assertEqual(args[args.index('--contig') + 1], str(source))
-                self.assertEqual('--local_contig' in args, options['flanking_k_list'][i] != 81)
+                self.assertEqual('--local_contig' in args, i != 0)
             self.assertTrue(any(args[args.index('-k') + 1] == '141' for args in graphs))
         verify_commands()
         self.assertFalse(list((output / 'tmp/flanking').rglob('*.edges.*')))
@@ -970,17 +993,22 @@ class NativeWorkflowTest(unittest.TestCase):
                     backbone_paths.append(backbone_path)
                     backbone = fasta(backbone_path)
                     local_path = prefix.with_suffix('.local.fa')
-                    local_paths.append(local_path)
-                    local = fasta(local_path)
-                    consensus = output / reference_dir / f'{prefix.name}.contig_ends.extended.fa'
-                    self.assertEqual(local_path.read_bytes(), consensus.read_bytes())
-                    self.assertEqual(Path(str(local_path) + '.info').read_bytes(),
-                                     Path(str(consensus) + '.info').read_bytes())
+                    outputs = [(archive_path, archive), (backbone_path, backbone)]
+                    if prefix == reduction:
+                        local_paths.append(None)
+                        self.assertFalse(local_path.exists())
+                    else:
+                        local_paths.append(local_path)
+                        outputs.append((local_path, fasta(local_path)))
+                        consensus = output / reference_dir / f'{prefix.name}.contig_ends.extended.fa'
+                        self.assertEqual(local_path.read_bytes(), consensus.read_bytes())
+                        self.assertEqual(Path(str(local_path) + '.info').read_bytes(),
+                                         Path(str(consensus) + '.info').read_bytes())
                     expected = [s for s in source.values() if len(s) <= 580]
                     expected += [end for s in archive.values() for end in (s[:290], s[-290:])]
                     self.assertCountEqual(backbone.values(), expected)
                     self.assertEqual(len({h.split()[0] for h in backbone}), len(backbone))
-                    for path, records in ((archive_path, archive), (backbone_path, backbone), (local_path, local)):
+                    for path, records in outputs:
                         self.assertEqual(Path(str(path) + '.info').read_text(),
                                          f'{len(records)} {sum(map(len, records.values()))}\n')
                 self.assertTrue(fasta(archive_paths[0]))
@@ -1022,7 +1050,10 @@ class NativeWorkflowTest(unittest.TestCase):
                 local_paths += [pooled_local, final_local]
                 for args, backbone_path, local_path in zip(graphs, backbone_paths, local_paths):
                     self.assertEqual(args[args.index('--contig') + 1], str(backbone_path))
-                    self.assertEqual(args[args.index('--local_contig') + 1], str(local_path))
+                    if local_path is None:
+                        self.assertNotIn('--local_contig', args)
+                    else:
+                        self.assertEqual(args[args.index('--local_contig') + 1], str(local_path))
                 self.assertEqual(['--input_prefix' in args for args in graphs],
                                  [False] + [not consensus_only] * 3)
                 iteration_inputs = [args[args.index('-c') + 1] for args in commands if args[1] == 'iterate']
@@ -1109,7 +1140,7 @@ class NativeWorkflowTest(unittest.TestCase):
             if prefix in key:
                 state[key.replace(prefix, old_prefix)] = state.pop(key)
         checkpoint.write_text(json.dumps(state))
-        mapping = output / 'tmp/k21/flank_mapping'
+        mapping = output / 'tmp/flanking/k21/flank_mapping'
         marker = mapping / 'mapping.json'
         cached = json.loads(marker.read_text())
         del cached['configuration']['reference_order']
@@ -1133,7 +1164,7 @@ class NativeWorkflowTest(unittest.TestCase):
         output = self.assemble('native ends threshold', extra=['--flanking-consensus-only'])
         rng = random.Random(9183)
         sequences = {n: ''.join(rng.choice('ACGT') for _ in range(n)) for n in (289, 290, 291, 579, 580, 581)}
-        source = output / 'intermediate_contigs/k21.contigs.fa'
+        source = output / 'intermediate_contigs/flanking/k21.contigs.fa'
         source.write_text(''.join('>boundary_{} flag=0 multi=5 len={}\n{}\n'.format(n, n, seq)
                                   for n, seq in sequences.items()))
         Path(str(source) + '.info').write_text('{} {}\n'.format(len(sequences), sum(sequences)))
@@ -1145,7 +1176,7 @@ class NativeWorkflowTest(unittest.TestCase):
         (output / 'final.contigs.fa').unlink()
         self.invoke(['--continue', '-o', output])
         actual = {header[1:].split()[0]: seq
-                  for header, seq in fasta(output / 'tmp/k21/k21.contig_ends.fa').items()}
+                  for header, seq in fasta(output / 'tmp/flanking/k21/k21.contig_ends.fa').items()}
         expected = {}
         for n, seq in sequences.items():
             if n < 580:
@@ -1157,12 +1188,12 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_contig_end_reference_sort_is_stable_and_reuses_mapping(self):
         output = self.assemble('sorted ends', k_list=None, extra=[
-            '--reduction-k-list', '21', '--flanking-k-list', '31'])
-        source = output / 'intermediate_contigs/k21.contigs.fa'
+            '--reduction-k-list', '21', '--flanking-k-list', '21,31'])
+        source = output / 'intermediate_contigs/flanking/k21.contigs.fa'
         checkpoint = output / 'checkpoints.native.json'
         log = output / 'log'
-        reference = output / 'tmp/k21/k21.contig_ends.fa'
-        extended = output / 'tmp/k21/k21.contig_ends.extended.fa'
+        reference = output / 'tmp/flanking/k21/k21.contig_ends.fa'
+        extended = output / 'tmp/flanking/k21/k21.contig_ends.extended.fa'
         shared = self.genome[240:530]
         records = [('z_whole', shared), ('l', shared + self.genome[900:1190]),
                    ('r', self.genome[50:340] + shared), ('a_whole', shared),
@@ -1202,7 +1233,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(options['flanking_k_list'], [31, 41, 61, 81])
         log = (output / 'log').read_text()
         self.assertIn('Reduce edges for k = 23 using k = 33', log)
-        self.assertIn('Restarting consensus flanking assembly at k = 31 from k = 23', log)
+        self.assertIn('Restarting flanking assembly at k = 31 from k = 23', log)
         self.assertTrue((output / 'tmp/k23/23.edges.info').exists())
         self.assertTrue((output / 'tmp/flanking/k31/31.sdbg_info').exists())
         self.assertFalse((output / 'tmp/k21').exists())
@@ -1244,9 +1275,13 @@ class NativeWorkflowTest(unittest.TestCase):
                 self.assertEqual(['--input_prefix' in args for args in graphs],
                                  [False, not consensus_only, not consensus_only] * 2)
                 refs = ['tmp/k51/k51.contig_ends.fa', 'tmp/extension/k21/k21.contig_ends.fa',
-                        'tmp/extension/k41/k41.contig_ends.fa', 'tmp/flanking/k31/k31.contig_ends.fa',
+                        'tmp/extension/k41/k41.contig_ends.fa', None,
                         'tmp/flanking/k41/k41.contig_ends.fa', 'tmp/flanking/k61/k61.contig_ends.fa']
                 for graph, reference in zip(graphs, refs):
+                    if reference is None:
+                        self.assertNotIn('--local_contig', graph)
+                        self.assertFalse((output / 'tmp/flanking/k31/flank_mapping').exists())
+                        continue
                     ends = output / reference
                     local = Path(graph[graph.index('--local_contig') + 1])
                     self.assertEqual(local.read_bytes(), ends.with_suffix('.extended.fa').read_bytes())
@@ -1301,7 +1336,7 @@ class NativeWorkflowTest(unittest.TestCase):
                     log = (output / 'log').read_text()
                     self.assertIn(f'Consensus local contigs for k = 31 -> {target}', log)
                     self.assertIn('Consensus local contigs for k = 21 -> 31', log)
-                    self.assertNotIn(f'Consensus local contigs for k = {target} -> 81', log)
+                    self.assertIn(f'Consensus local contigs for k = {target} -> 81', log)
 
                     commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                                 if 'command ' in line and '["--core"' in line]
@@ -1311,7 +1346,7 @@ class NativeWorkflowTest(unittest.TestCase):
                     graphs_81 = [args for args in commands if args[1] == 'seq2sdbg'
                                  and args[args.index('--output_prefix') + 1] == str(output / 'tmp/flanking/k81/81')]
                     self.assertTrue(graphs_81)
-                    self.assertTrue(all('--local_contig' not in args for args in graphs_81))
+                    self.assertTrue(all('--local_contig' in args for args in graphs_81))
                     backbone = (f'tmp/flanking/k{target}/{target}.anchors.fa' if anchored else
                                 'intermediate_contigs/flanking/k31.contigs.fa')
                     local_input = output / f'tmp/flanking/k{target}/{target}.outward.fa' if anchored else local
@@ -1463,7 +1498,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertTrue((output / 'done').exists())
         self.assertFalse((output / 'tmp/reads.lib.bin').exists())
         self.assertFalse((output / 'tmp/flash').exists())
-        self.assertNotIn('Restarting consensus', (output / 'log').read_text())
+        self.assertNotIn('Restarting flanking', (output / 'log').read_text())
 
     def test_export_preservation_and_custom_scratch_cleanup(self):
         scratch = self.root / 'custom scratch'
@@ -1471,7 +1506,7 @@ class NativeWorkflowTest(unittest.TestCase):
         options = json.loads((output / 'options.json').read_text())
         self.assertFalse(Path(options['temp_dir']).exists())
         self.assertTrue((output / 'tmp/flash/library.0.merged.fa.gz').exists())
-        self.assertTrue((output / 'tmp/k21/k21.contig_ends.extended.fa').exists())
+        self.assertTrue((output / 'tmp/flanking/k21/k21.contig_ends.extended.fa').exists())
         self.assertTrue((output / 'tmp/flanking/k21/flank_mapping/reads.sam').exists())
         self.assertTrue((output / 'done').exists())
 

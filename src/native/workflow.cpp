@@ -110,7 +110,7 @@ Assembly:
   --reduction-k-list LIST      [61]
   --reduction-end-anchors      Opt into anchors in descending reduction [off by default]
   --extension-k-list LIST      Separate cut-out rounds [21,31,41 with the default schedule]
-  --flanking-k-list LIST       [81,101,121,141]; k81 skips alignment and consensus
+  --flanking-k-list LIST       [81,101,121,141]; first round skips alignment and consensus
   --flanking-consensus-only    Skip iterative read edges in extension and flanking [default]
   --flanking-read-edges        Include iterative read edges in extension and flanking
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
@@ -276,13 +276,13 @@ struct EarlyTerminate { int k; };
 
 class Driver {
   enum class Phase { Reduction, Extension, Flanking };
-  static bool skip_consensus(Phase target_phase, int k) {
-    return target_phase == Phase::Flanking && k == 81;
+  bool skip_consensus(Phase target_phase, int k) const {
+    return target_phase == Phase::Flanking && k == opt.flanking_k_list.front();
   }
   bool use_consensus(Phase target_phase, int k) const {
     return !opt.no_local && !skip_consensus(target_phase, k);
   }
-  static std::string graph_checkpoint(std::string name, Phase target_phase, int k) {
+  std::string graph_checkpoint(std::string name, Phase target_phase, int k) const {
     if (skip_consensus(target_phase, k)) name += "-without-consensus";
     return name;
   }
@@ -1242,8 +1242,7 @@ class Driver {
     log("Reduction k list: " + Json(opt.reduction_k_list).dump());
     if (!opt.extension_k_list.empty()) log("Extension k list: " + Json(opt.extension_k_list).dump());
     log("Flanking k list: " + Json(opt.flanking_k_list).dump());
-    for (int k : opt.flanking_k_list)
-      if (skip_consensus(Phase::Flanking, k)) log("Skip alignment and consensus for flanking k = " + number(k));
+    log("Skip alignment and consensus for flanking k = " + number(opt.flanking_k_list.front()));
     if (opt.flanking_consensus_only)
       log("Flanking consensus-only mode: retained contigs and consensus; no iterative read-derived edges");
     try {
@@ -1298,14 +1297,12 @@ class Driver {
       } else {
         Args earlier_flanking_assemblies;
         if (!reduction.empty()) {
-          if (!opt.flanking_end_anchors && use_consensus(Phase::Flanking, opt.flanking_k_list.front()))
-            local(current, opt.flanking_k_list.front());
           const auto source = contig(current);
           const int source_k = current;
           assembly_phase = Phase::Flanking;
           mkdirs(contig_dir());
           current = opt.flanking_k_list.front();
-          log("Restarting consensus flanking assembly at k = " + number(current) + " from k = " + number(source_k));
+          log("Restarting flanking assembly at k = " + number(current) + " from k = " + number(source_k));
           if (opt.flanking_end_anchors) flanking_cut_out(source_k, current, source, true, earlier_flanking_assemblies);
           else if (opt.flanking_stitched_anchors) anchor_transition(source_k, current, source, AnchorStage::FlankingSeed);
           else { seed(source_k, source); assemble(current, graph(current)); }

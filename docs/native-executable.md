@@ -61,7 +61,8 @@ Each paired library exports gzip FASTA under `OUT_DIR/tmp/flash/`:
 - `library.N.unmerged.2.fa.gz`
 
 `assembly_inputs.json` lists nonempty exports used both for binary-library
-construction and for consensus mapping at every flanking transition. Empty exports
+construction and for consensus mapping during extension and after the first
+flanking round. Empty exports
 are still valid gzip files, but are omitted from that list. `merged.json` separately
 lists merged exports for provenance, including empty ones. Consensus does not add
 the original `-r` libraries. All FLASH-derived binary libraries are marked single-end.
@@ -101,9 +102,10 @@ Each list must be strictly increasing, with odd values in [15,255]. Adjacent
 reduction steps may be at most 28; flanking steps may be at most 40. Explicit
 reduction lists are not restricted to k<=60. The lists are supplied in ascending
 order; the reduction phase assembles them in descending order. The resulting
-smallest-k assembly seeds the next phase. Flanking at k81 skips read mapping and
-consensus, so the default k81 graph uses only the pooled reduction and extension
-contigs. Extension rounds and flanking targets other than k81 still use the same
+smallest-k assembly seeds the next phase. The first entry in `--flanking-k-list`
+skips read mapping and consensus, so the default k81 graph uses only the pooled
+reduction and extension contigs. With `71,81,101,121,141`, k71 skips consensus
+and k81 uses it. Extension and subsequent flanking rounds still use the same
 290-base end extraction, Minimap2 parameters, and extended-only consensus local files.
 Final contigs are filtered and merged in C++ without shell pipelines.
 
@@ -138,9 +140,9 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
 The extension rounds use separate 290 nt ends for long contigs and whole
 contigs of 580 nt or less. The first flanking k pools the full reduction
 seed and all extension assemblies. Each subsequent flanking k uses the
-preceding flanking assembly in full. Each transition except flanking k81 builds
-fresh consensus from its full source assembly or pool. The k lists can overlap or restart at
-a smaller k; extension has separate `intermediate_contigs/extension/` and
+preceding flanking assembly in full. Each transition except the first flanking
+round builds fresh consensus from its full source assembly. The k lists can
+overlap or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and
 `tmp/extension/` directories. The flag does not require
 `--flanking-end-anchors` and cannot be combined with
 `--flanking-stitched-anchors`.
@@ -155,8 +157,9 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o anchored \
   --flanking-consensus-only --keep-tmp-files
 ```
 
-Before the last two flanking graphs, MEGAHIT first builds consensus from the
-preceding assembly and writes only consensus to `kN.local.fa`. The
+Before the last two flanking graphs, MEGAHIT builds consensus from the preceding
+assembly unless that round is the first flanking k. Only consensus is written to
+`kN.local.fa`. The
 `kN.end-contigs.fa` backbone contains the first and last 290 nt of each contig
 longer than 580 nt as separate FASTA records, and all contigs of 580 nt or
 less. There is no artificial join.
@@ -167,7 +170,8 @@ For the second-to-last flanking graph, MEGAHIT pools the full contigs from
 all preceding flanking assemblies and the reduction assembly that seeded
 flanking, if present. The pool, including short contigs, goes into
 `kN.last-assembly.contigs.fa`, where `N` is the second-to-last flanking k.
-Reads are mapped to its ends to produce `kN.last-assembly.local.fa`. The last
+Unless this is the first flanking round, reads are mapped to the pooled ends to
+produce `kN.last-assembly.local.fa`. The last
 graph uses the complete assembly output from kN, not the pool, plus fresh
 consensus from that output in `kN.local.fa`. With only one flanking k, the
 sole round uses the complete seed assembly if there is one.
