@@ -381,6 +381,32 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertNotIn('Merge k =', (output / 'log').read_text())
         self.assertTrue((output / 'done').exists())
 
+    def test_mercy_is_opt_in_and_first_flanking_only(self):
+        # Matching k values used to enable mercy during single-k reduction.
+        lists = ['--reduction-k-list', '21', '--flanking-k-list', '21,31']
+        extension = ['--extension-k-list', '21,29']
+        for label, flags, enabled in (
+                ('default', extension, False),
+                ('plain flanking', ['--mercy'], True),
+                ('cut-out extension', extension + ['--mercy'], True),
+                ('min count one', extension + ['--mercy', '--min-count', '1'], False)):
+            with self.subTest(label=label):
+                output = self.assemble('mercy ' + label, extra=lists + flags, k_list=None)
+                self.assertEqual(json.loads((output / 'options.json').read_text())['no_mercy'], not enabled)
+                log = (output / 'log').read_text()
+                self.assertEqual(log.count('Adding mercy edges...'), int(enabled))
+                self.assertNotIn('--need_mercy', log)
+                commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                            if 'command ' in line and '["--core","seq2sdbg"' in line and
+                            '"--mercy_edge_prefix"' in line]
+                self.assertEqual(len(commands), int(enabled))
+                if enabled:
+                    command = commands[0]
+                    self.assertEqual(command[command.index('--mercy_edge_prefix') + 1],
+                                     str(output / 'tmp/flanking/k21/21.mercy'))
+                    self.assertNotIn('--input_prefix', command)
+                    self.assertTrue((output / 'tmp/flanking/k21/21.mercy.cand').exists())
+
     def test_exact_sort_dedup_integrates_with_native_workflow_and_resume(self):
         output = self.assemble('sort merge dedup', extra=['--merge-dedup', 'sort', '--merge-sort-memory', '0.125'])
         options = json.loads((output / 'options.json').read_text())

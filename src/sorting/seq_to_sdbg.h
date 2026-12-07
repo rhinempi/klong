@@ -40,6 +40,7 @@ struct Seq2SdbgOption {
   std::string addi_contig;
   std::string local_contig;
   std::string input_prefix;
+  std::string mercy_edge_prefix;
   std::string output_prefix;
   int mem_flag{1};
   bool need_mercy{false};
@@ -84,6 +85,6 @@ class SeqToSdbg : public BaseSequenceSortingEngine {
 
   // output
   SdbgWriter sdbg_writer_;
-  void GenMercyEdges();
+  void GenMercyEdges(const std::string &prefix, SeqPackage &solid_edges);
 };
 #endif  // MEGAHIT_SEQ_TO_SDBG_H

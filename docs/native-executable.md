@@ -118,6 +118,14 @@ Explicit phase lists and the new defaults are not shortened based on read length
 All three lists are saved in `options.json`; continuation restores them. Older native
 runs without these fields retain their historical shared-list behavior.
 
+Mercy k-mers are off by default. Pass `--mercy` to add them to the first
+flanking graph only. No new mercy edges are added in reduction, extension,
+or later flanking rounds. The first flanking build uses read-counted edges
+at that k as a lookup for rescue; in consensus-only mode those solid
+read-counted edges are not imported into the graph. Use `--no-mercy` to
+disable rescue explicitly. `--min-count 1` always disables mercy, and
+`--continue` uses the saved setting.
+
 ### Experimental End Anchors
 
 End anchoring is off by default. Standard flanking builds each SdBG from

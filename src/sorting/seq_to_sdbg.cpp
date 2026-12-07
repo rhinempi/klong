@@ -23,6 +23,7 @@
 
 #include <omp.h>
 #include <deque>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -168,11 +169,11 @@ int64_t SeqToSdbg::Lv0EncodeDiffBase(int64_t read_id) {
   return EncodeEdgeOffset(read_id, 0, 0, seq_pkg_);
 }
 
-void SeqToSdbg::GenMercyEdges() {
+void SeqToSdbg::GenMercyEdges(const std::string &prefix, SeqPackage &solid_edges) {
   std::vector<int64_t> edge_lookup(kLookUpSize * 2);
-  InitLookupTable(edge_lookup.data(), seq_pkg_);
+  InitLookupTable(edge_lookup.data(), solid_edges);
 
-  BinaryReader binary_reader(opt_.input_prefix + ".cand");
+  BinaryReader binary_reader(prefix + ".cand");
   AsyncSequenceReader reader(&binary_reader, false, 1 << 16, 1 << 23);
   std::deque<GenericKmer> mercy_edges;
   SpinLock mercy_lock;
@@ -220,7 +221,7 @@ void SeqToSdbg::GenMercyEdges() {
       for (int i = 0; i + opt_.k <= read_len; ++i) {
         if (!has_in[i]) {
           // search rc
-          if (BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
+          if (BinarySearchKmer(rev_kmer, edge_lookup.data(), solid_edges,
                                opt_.k) != -1) {
             has_in[i] = true;
           } else {
@@ -237,7 +238,7 @@ void SeqToSdbg::GenMercyEdges() {
                 break;
               }
 
-              if (BinarySearchKmer(kmer, edge_lookup.data(), seq_pkg_,
+              if (BinarySearchKmer(kmer, edge_lookup.data(), solid_edges,
                                    opt_.k + 1) != -1) {
                 has_in[i] = true;
                 break;
@@ -251,14 +252,14 @@ void SeqToSdbg::GenMercyEdges() {
 
         // check whether has out
         int64_t edge_id =
-            BinarySearchKmer(kmer, edge_lookup.data(), seq_pkg_, opt_.k);
+            BinarySearchKmer(kmer, edge_lookup.data(), solid_edges, opt_.k);
 
         if (edge_id != -1) {
           has_out[i] = true;
 
           // BWT see whether the next has in too
           if (i + opt_.k < read_len &&
-              seq_pkg_.GetSeqView(edge_id).base_at(opt_.k) ==
+              solid_edges.GetSeqView(edge_id).base_at(opt_.k) ==
                   seq_view.base_at(i + opt_.k)) {
             has_in[i + 1] = true;
           }
@@ -270,7 +271,7 @@ void SeqToSdbg::GenMercyEdges() {
           rev_kmer.ShiftPreappend(next_char, opt_.k + 1);
 
           if (rev_kmer.cmp(kmer, opt_.k + 1) <= 0 &&
-              BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
+              BinarySearchKmer(rev_kmer, edge_lookup.data(), solid_edges,
                                opt_.k + 1) != -1) {
             has_out[i] = true;
             has_in[i + 1] = true;
@@ -286,7 +287,7 @@ void SeqToSdbg::GenMercyEdges() {
                 break;
               }
 
-              if (BinarySearchKmer(rev_kmer, edge_lookup.data(), seq_pkg_,
+              if (BinarySearchKmer(rev_kmer, edge_lookup.data(), solid_edges,
                                    opt_.k + 1) != -1) {
                 has_out[i] = true;
                 break;
@@ -433,13 +434,25 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
         multiplicity.size(), multiplicity.capacity());
   }
 
-  if (opt_.need_mercy) {
+  if (opt_.need_mercy || !opt_.mercy_edge_prefix.empty()) {
     SimpleTimer timer;
     timer.reset();
     timer.start();
     xinfo("Adding mercy edges...\n");
 
-    GenMercyEdges();
+    if (opt_.need_mercy) {
+      GenMercyEdges(opt_.input_prefix, seq_pkg_);
+    } else {
+      EdgeReader solid_reader(opt_.mercy_edge_prefix);
+      auto metadata = solid_reader.GetMetadata();
+      if (!metadata.is_sorted || metadata.kmer_size != opt_.k) {
+        throw std::runtime_error("Mercy lookup requires sorted counted edges at the graph k");
+      }
+      SeqPackage solid_edges;
+      solid_edges.ReserveBases(metadata.num_edges * (opt_.k + 1));
+      solid_reader.ReadAll(&solid_edges, false);
+      GenMercyEdges(opt_.mercy_edge_prefix, solid_edges);
+    }
     timer.stop();
     xinfo("Done. Time elapsed: {.4}\n", timer.elapsed());
     xinfo(

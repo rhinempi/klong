@@ -63,7 +63,7 @@ struct Options {
       num_cpu_threads = 0, cleaning_rounds = 5, mem_flag = 1,
       flash_min_overlap = 10, flash_max_overlap = 65, flash_phred_offset = 33, flash_min_workers = 2;
   bool test_mode = false, continue_mode = false, force_overwrite = false,
-       auto_k = true, set_list_by_min_max_step = false, no_mercy = false,
+       auto_k = true, set_list_by_min_max_step = false, no_mercy = true,
        no_local = false, keep_tmp_files = false, kmin_1pass = false,
        debug_assembly = false, merge_pairs = true, verbose = false, hw_accel = true;
   std::vector<int> k_list{21, 29, 39, 59, 79, 99, 119, 141};
@@ -127,7 +127,9 @@ Assembly:
   --merge-dedup bloom|sort    Accepted for legacy option compatibility
   --merge-sort-memory X       Reduced-edge sort record buffers in MiB [128]
   --min-contig-len N           Final minimum contig length [200]
-  --no-mercy --no-local --kmin-1pass --no-hw-accel
+  --mercy                      Add mercy k-mers at the first flanking k [off]
+  --no-mercy                   Disable mercy k-mers
+  --no-local --kmin-1pass --no-hw-accel
   --bubble-level N             Bubble cleaning intensity [2]
   --merge-level LENGTH,SIM     Complex bubble merging [20,0.95]
   --prune-level N --prune-depth X  [2,2]
@@ -234,6 +236,7 @@ Options parse(int argc, char **argv) {
       opt.merge_len = static_cast<int>(real(fields[0])); opt.merge_similar = real(fields[1]);
     } else if (key == "--merge-pairs") opt.merge_pairs = true;
     else if (key == "--no-merge-pairs") opt.merge_pairs = false;
+    else if (key == "--mercy") opt.no_mercy = false;
     else if (key == "--no-mercy") opt.no_mercy = true;
     else if (key == "--no-local") opt.no_local = true;
     else if (key == "--flanking-consensus-only") opt.flanking_consensus_only = true;
@@ -356,9 +359,12 @@ class Driver {
     atomic_json(checkpoints(), completed);
   }
   Args graph_options(int k, const std::string &output, int from = 0) const {
-    return {"--host_mem", number(host_mem), "--mem_flag", number(opt.mem_flag),
-            "--output_prefix", output, "--num_cpu_threads", number(opt.num_cpu_threads),
-            "-k", number(k), "--kmer_from", number(from)};
+    Args args{"--host_mem", number(host_mem), "--mem_flag", number(opt.mem_flag),
+              "--output_prefix", output, "--num_cpu_threads", number(opt.num_cpu_threads),
+              "-k", number(k), "--kmer_from", number(from)};
+    if (assembly_phase == Phase::Flanking && !opt.no_mercy && k == opt.flanking_k_list.front())
+      args.insert(args.end(), {"--mercy_edge_prefix", output + ".mercy"});
+    return args;
   }
   void stop_producers() {
     for (pid_t pid : producers) {
@@ -722,13 +728,25 @@ class Driver {
       atomic_json(assembly_manifest, assembly_inputs);
     });
   }
+  void count_edges(int k, const std::string &output, const std::string &message) {
+    core({"count", "-k", number(k), "-m", number(opt.min_count), "--host_mem", number(host_mem),
+          "--mem_flag", number(opt.mem_flag), "--output_prefix", output,
+          "--num_cpu_threads", number(opt.num_cpu_threads), "--read_lib_file", lib()}, message);
+  }
   void count(int k, bool first) {
     std::string output = first ? graph(k) : read_count(k);
     checkpoint("count-k" + number(k), {output + ".edges.info"}, [&]() {
-      core({"count", "-k", number(k), "-m", number(opt.min_count), "--host_mem", number(host_mem),
-            "--mem_flag", number(opt.mem_flag), "--output_prefix", output,
-            "--num_cpu_threads", number(opt.num_cpu_threads), "--read_lib_file", lib()},
-           "Extract read-counted (k+1)-mers for k = " + number(k));
+      count_edges(k, output, "Extract read-counted (k+1)-mers for k = " + number(k));
+    });
+  }
+  void start_flanking() {
+    assembly_phase = Phase::Flanking;
+    mkdirs(contig_dir());
+    if (opt.no_mercy) return;
+    const int k = opt.flanking_k_list.front();
+    const auto prefix = graph(k) + ".mercy";
+    checkpoint("mercy-read-count-k" + number(k), {prefix + ".edges.info", prefix + ".cand"}, [&]() {
+      count_edges(k, prefix, "Prepare mercy candidates for flanking k = " + number(k));
     });
   }
   void graph_edges(int k, const std::string &input, const std::string &output,
@@ -810,7 +828,10 @@ class Driver {
   }
   void graph_sequences(int k, int from) {
     std::string output = graph(k);
-    const auto key = "sequence-graph-k" + number(k);
+    // Older runs could accidentally enable mercy in a matching reduction graph.
+    const bool old_reduction_mercy = assembly_phase == Phase::Reduction &&
+        !opt.reduction_k_list.empty() && !opt.no_mercy && k == opt.flanking_k_list.front();
+    const auto key = std::string(old_reduction_mercy ? "sequence-graph-no-mercy-k" : "sequence-graph-k") + number(k);
     checkpoint(from ? graph_checkpoint(key, Phase::Flanking, k) : key, {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(k, output, from);
       args.insert(args.end(), common.begin(), common.end());
@@ -837,9 +858,8 @@ class Driver {
         }
       }
       if (from && !bases) throw EarlyTerminate{from};
-      const int first_graph = assembly_phase == Phase::Extension ? opt.extension_k_list.front() :
-                                                                  opt.flanking_k_list.front();
-      if (!opt.no_mercy && k == first_graph) args.push_back("--need_mercy");
+      if (!from && !opt.no_mercy && opt.reduction_k_list.empty() && opt.extension_k_list.empty())
+        args.push_back("--need_mercy");
       core(args, "Build graph for k = " + number(k));
     });
   }
@@ -1092,8 +1112,7 @@ class Driver {
     }
 
     const auto extension_source = contig(current);
-    assembly_phase = Phase::Flanking;
-    mkdirs(contig_dir());
+    start_flanking();
     const int first = opt.flanking_k_list.front();
     log("Start pooled flanking at k = " + number(first) + " from extension k = " + number(current));
     cut_out_transition(current, first, extension_source, true, earlier_assemblies, CutOutStage::Pool);
@@ -1257,7 +1276,7 @@ class Driver {
           Args args{"read2sdbg", "-k", number(first), "-m", number(opt.min_count),
                     "--host_mem", number(host_mem), "--mem_flag", number(opt.mem_flag),
                     "--output_prefix", output, "--num_cpu_threads", number(opt.num_cpu_threads), "--read_lib_file", lib()};
-          if (!opt.no_mercy) args.push_back("--need_mercy");
+          if (!opt.no_mercy && !separate_extension) args.push_back("--need_mercy");
           core(args, "Build first graph in one pass");
         });
       } else count(first, true);
@@ -1299,8 +1318,7 @@ class Driver {
         if (!reduction.empty()) {
           const auto source = contig(current);
           const int source_k = current;
-          assembly_phase = Phase::Flanking;
-          mkdirs(contig_dir());
+          start_flanking();
           current = opt.flanking_k_list.front();
           log("Restarting flanking assembly at k = " + number(current) + " from k = " + number(source_k));
           if (opt.flanking_end_anchors) flanking_cut_out(source_k, current, source, true, earlier_flanking_assemblies);
