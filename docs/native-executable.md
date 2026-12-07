@@ -102,11 +102,11 @@ Each list must be strictly increasing, with odd values in [15,255]. Adjacent
 reduction steps may be at most 28; flanking steps may be at most 40. Explicit
 reduction lists are not restricted to k<=60. The lists are supplied in ascending
 order; the reduction phase assembles them in descending order. The resulting
-smallest-k assembly seeds the next phase. The first entry in `--flanking-k-list`
-skips read mapping and consensus, so the default k81 graph uses only the pooled
-reduction and extension contigs. With `71,81,101,121,141`, k71 skips consensus
-and k81 uses it. Extension and subsequent flanking rounds still use the same
-290-base end extraction, Minimap2 parameters, and extended-only consensus local files.
+smallest-k assembly seeds the next phase. At k100 and below, the first flanking
+round skips read mapping and consensus, so the default k81 graph uses only the
+pooled reduction and extension contigs. Extension and subsequent flanking
+rounds through k100 use Minimap2 consensus. Flanking targets above k100 use
+local de Bruijn graph assembly and iterative read edges instead.
 Final contigs are filtered and merged in C++ without shell pipelines.
 
 For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and presets retain their
@@ -148,9 +148,9 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
 The extension rounds use separate 290 nt ends for long contigs and whole
 contigs of 580 nt or less. The first flanking k pools the full reduction
 seed and all extension assemblies. Each subsequent flanking k uses the
-preceding flanking assembly in full. Each transition except the first flanking
-round builds fresh consensus from its full source assembly. The k lists can
-overlap or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and
+preceding flanking assembly in full. Each transition that uses consensus or
+local assembly runs it on its full source assembly. The k lists can overlap
+or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and
 `tmp/extension/` directories. The flag does not require
 `--flanking-end-anchors` and cannot be combined with
 `--flanking-stitched-anchors`.
@@ -165,10 +165,7 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o anchored \
   --flanking-consensus-only --keep-tmp-files
 ```
 
-Before the last two flanking graphs, MEGAHIT builds consensus from the preceding
-assembly unless that round is the first flanking k. Only consensus is written to
-`kN.local.fa`. The
-`kN.end-contigs.fa` backbone contains the first and last 290 nt of each contig
+The `kN.end-contigs.fa` backbone contains the first and last 290 nt of each contig
 longer than 580 nt as separate FASTA records, and all contigs of 580 nt or
 less. There is no artificial join.
 The unsplit long contigs are saved in `kN.cut-out.contigs.fa` alongside
@@ -178,15 +175,15 @@ For the second-to-last flanking graph, MEGAHIT pools the full contigs from
 all preceding flanking assemblies and the reduction assembly that seeded
 flanking, if present. The pool, including short contigs, goes into
 `kN.last-assembly.contigs.fa`, where `N` is the second-to-last flanking k.
-Unless this is the first flanking round, reads are mapped to the pooled ends to
-produce `kN.last-assembly.local.fa`. The last
-graph uses the complete assembly output from kN, not the pool, plus fresh
-consensus from that output in `kN.local.fa`. With only one flanking k, the
+When enabled for that k, consensus or local assembly runs on the pool to produce
+`kN.last-assembly.local.fa`. The last graph uses the complete assembly output
+from kN, not the pool, plus fresh local contigs from that output in `kN.local.fa`.
+With only one flanking k, the
 sole round uses the complete seed assembly if there is one.
 
 There is no post-assembly anchor matcher. If iterative read edges are
-enabled, each transition indexes its own backbone. `--no-local` skips
-consensus without changing the backbone.
+enabled, each transition indexes its own backbone. `--no-local` skips both
+consensus and local assembly without changing the backbone.
 
 `--flanking-stitched-anchors` selects the previous matching workflow instead.
 Each stitched-mode flanking end anchor is 290 nt. Contigs longer than 580 nt supply one
@@ -291,17 +288,19 @@ can be used independently of either flanking mode.
 Reduction anchors and raw unitigs are kept under `tmp/kN/assembly_graph/`
 when using `--keep-tmp-files`.
 
-Consensus-only is the default. It skips read-derived iterative `.edges.*`
-generation throughout extension and flanking. In standard flanking, each new SdBG instead uses
-retained contigs, bubble/additional contig sequences, and consensus `.local.fa` sequences. Stale
-iterative edge files are ignored. Retained contigs can carry an iteration forward
-even without new consensus extensions. Reduction and the initial seeding graph
-are unchanged. Use `--flanking-read-edges` to enable iterative read edges, or
-`--flanking-consensus-only` to explicitly select the default. Native resume
-preserves the saved mode; use a fresh output directory to change it. Consensus uses both
-merged and unmerged FLASH exports. Without paired libraries, with
-`--no-merge-pairs`, or with `--no-local`, this mode can only rebuild from retained
-contig sequences.
+Through flanking k100, `--flanking-consensus-only` (the default) skips iterative
+`.edges.*` generation in flanking and extension and ignores stale edge files.
+Use `--flanking-read-edges` to include iterative edges in those rounds. Consensus
+uses the merged and unmerged FLASH exports. Without those exports, or with
+`--no-local`, consensus contributes no sequences.
+
+For flanking k greater than 100, both settings use the legacy `local` assembler
+and iterative read edges. `local` uses the binary read library and the preceding
+full contigs to write `.local.fa` and `.info`. The graph combines those sequences,
+the iterative `(k+1)`-mer edges, and its retained contigs. `--no-local` disables
+local assembly but leaves iterative edges enabled. For a first flanking seed,
+iterative edges require a preceding assembly and an increasing k step of at most
+40. A resumed run rebuilds older high-k graphs that used consensus instead.
 
 Contigs shorter than 580 bp are retained whole and may extend on both sides.
 Contigs of 580 bp or longer produce separate 290 bp `|start` and `|end` references,

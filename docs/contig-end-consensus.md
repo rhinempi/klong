@@ -6,11 +6,12 @@ Python driver remains in the source tree only for regression comparison;
 its numbered checkpoints cannot be resumed by the native driver.
 
 The default schedule assembles reduction k61, runs cut-out extension at
-k21, k31, and k41, then flanks at k81, k101, k121, and k141. The first
-entry in the flanking list skips read alignment and consensus. With extension
-enabled, that graph uses pooled full contigs from reduction and extension.
+k21, k31, and k41, then flanks at k81, k101, k121, and k141. The default k81
+graph uses pooled full contigs from reduction and extension, without read
+alignment or consensus. Flanking targets above k100 use local de Bruijn graph
+assembly of reads from the binary library and iterative edges instead.
 
-During extension and after the first flanking graph, the consensus stage runs:
+During extension and after the first flanking graph through k100, consensus runs:
 
 1. Extract contig ends from the graph's contig input or from the full
    assembly before cutting out ends in the extension phase.
@@ -21,25 +22,25 @@ During extension and after the first flanking graph, the consensus stage runs:
 3. Build outward consensus extensions in native C++.
 4. Publish extended records as the transition's `.local.fa` and `.info` file.
 5. Build the next SdBG with the previous assembly and the new local-contig
-   input, following the configured flanking list. Iterative read edges are
-   off by default; `--flanking-read-edges` enables them.
+   input, following the configured flanking list. At these k values, iterative
+   read edges are off by default; `--flanking-read-edges` enables them.
 
 In the default workflow, reduction contigs seed only the first flanking
-graph. Later graphs use the previous flanking assembly and consensus from
-it, even when the next flanking k equals a reduction k.
+graph. Later graphs use the previous flanking assembly and local sequences
+from it, even when the next flanking k equals a reduction k.
 
 With `--flanking-end-anchors`, rounds before the last two use separate 290 nt
 end fragments and full contigs of 580 nt or less as the backbone. The
 second-to-last round pools the preceding full assemblies as its backbone,
 and the final round uses only the assembly produced by the second-to-last
-round as its backbone. Except for the first flanking round, these rounds map
-reads to their own backbone's ends and use only the resulting consensus as `.local.fa`.
+round as its backbone. Where the workflow builds consensus or local assembly,
+those reads are selected using the corresponding full backbone.
 
 With `--extension-k-list`, the cut-out rounds run separately before
 flanking. The first flanking round uses the pool of full assemblies from
 extension and its reduction seed; later flanking rounds use the preceding
-flanking assembly in full. The first flanking graph has no `.local.fa` input;
-later flanking graphs use consensus-only `.local.fa` files.
+flanking assembly in full. Flanking seed graphs through k100 have no `.local.fa`;
+later graphs use consensus through k100 and local assembly above k100.
 
 Flanking uses
 `intermediate_contigs/flanking/kN.*` and `tmp/flanking/kN/` to avoid overwriting
@@ -51,10 +52,9 @@ FLASH preprocessing is enabled by default and runs before binary-library
 construction. Merged sequences and both unmerged mates are used as single-end
 assembly inputs, and the same exports supply consensus. `--no-merge-pairs`
 disables this preprocessing and FLASH-based consensus; without these inputs the
-local FASTA is empty and its info file is `0 0`. There is no automatic fallback to
-IDBA. `--no-local` disables local-contig publication and graph input entirely.
-The old core `local` subcommand remains available for standalone use but is
-not called by the launcher. Custom lists start flanking at the first flanking k,
+consensus FASTA is empty and its info file is `0 0`. High-k local assembly
+is independent of the FLASH exports. `--no-local` disables local-contig
+publication and graph input entirely. Custom lists start flanking at the first flanking k,
 which can differ from the smallest reduction k used as the source. Workflows
 without a reduction list retain their increasing-k path without a handoff.
 

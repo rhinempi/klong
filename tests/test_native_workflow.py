@@ -466,18 +466,37 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual([args[args.index('--contig') + 1] for args in graphs],
                          list(map(str, full_inputs)))
         self.assertEqual(['--local_contig' in args for args in graphs], [False, True, True, True])
+        self.assertEqual(['--input_prefix' in args for args in graphs], [False, True, True, True])
         expected_references = [output / 'tmp/k61/k61.contig_ends.fa']
         expected_references += [output / f'tmp/extension/k{k}/k{k}.contig_ends.fa' for k in (21, 31)]
-        expected_references += [output / f'tmp/flanking/k{k}/k{k}.contig_ends.fa' for k in (101, 121, 141)]
         mappings = [args for args in commands if args[1] == 'minimap2']
         self.assertEqual([args[args.index('-o') + 2] for args in mappings], list(map(str, expected_references)))
-        self.assertEqual(len([args for args in commands if args[1] == 'endconsensus']), 6)
+        self.assertEqual(len([args for args in commands if args[1] == 'endconsensus']), 3)
+        locals_ = [args for args in commands if args[1] == 'local']
+        iterations = [args for args in commands if args[1] == 'iterate']
+        self.assertEqual(len(locals_), 3)
+        self.assertEqual(len(iterations), 3)
+        for from_k, to_k, graph, local_command, iteration in zip((81, 101, 121), (101, 121, 141),
+                                                                graphs[1:], locals_, iterations):
+            path = flanking / f'k{from_k}.local.fa'
+            self.assertEqual(graph[graph.index('--local_contig') + 1], str(path))
+            self.assertEqual(local_command[local_command.index('-c') + 1], str(flanking / f'k{from_k}.contigs.fa'))
+            self.assertEqual(local_command[local_command.index('-l') + 1], str(output / 'tmp/reads.lib'))
+            self.assertEqual(local_command[local_command.index('--kmax') + 1], str(to_k))
+            self.assertTrue(path.exists())
+            self.assertTrue(Path(str(path) + '.info').exists())
+            self.assertEqual(iteration[iteration.index('-k') + 1], str(from_k))
+            self.assertEqual(iteration[iteration.index('-s') + 1], str(to_k - from_k))
+            self.assertEqual(graph[graph.index('--input_prefix') + 1], iteration[iteration.index('-o') + 1])
+            self.assertFalse((output / f'tmp/flanking/k{to_k}/flank_mapping').exists())
         self.assertFalse((output / 'tmp/flanking/k81/flank_mapping').exists())
         self.assertFalse((flanking / 'k81.last-assembly.local.fa').exists())
 
         # A pre-skip k81 checkpoint must not silently reuse a graph made with local.fa.
         state_path = output / 'checkpoints.native.json'
         state = json.loads(state_path.read_text())
+        for from_k, to_k in ((81, 101), (101, 121), (121, 141)):
+            self.assertIn(f'flanking/cut-out-last-graph-k{from_k}-to-k{to_k}-local-assembly-and-iterative', state)
         old_key = 'flanking/cut-out-graph-k41-to-k81'
         new_key = old_key + '-without-consensus'
         state[old_key] = state.pop(new_key)
@@ -510,16 +529,30 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertNotIn('Skip alignment and consensus for flanking k = 81', log)
         self.assertIn('Consensus local contigs for k = 31 -> 41', log)
         self.assertIn('Consensus local contigs for k = 71 -> 81', log)
-        self.assertIn('Consensus local contigs for k = 81 -> 101', log)
+        self.assertNotIn('Consensus local contigs for k = 81 -> 101', log)
+        self.assertIn('Local assembly for flanking k = 101 from k = 81', log)
+        self.assertIn('Extract iterative edges from k = 81 to 101', log)
         commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                     if 'command ' in line and '["--core","seq2sdbg"' in line]
         graphs = [args for args in commands if str(graph_dir) in args[args.index('--output_prefix') + 1]]
         self.assertEqual([args[args.index('-k') + 1] for args in graphs], ['71', '81', '101'])
         self.assertEqual(['--local_contig' in args for args in graphs], [False, True, True])
+        self.assertEqual(['--input_prefix' in args for args in graphs], [False, False, True])
+
+    def test_high_flanking_iterative_edges_respect_no_local(self):
+        output = self.assemble('high flanking without local', k_list=None, extra=[
+            '--reduction-k-list', '81', '--flanking-k-list', '101,121', '--no-local'])
+        log = (output / 'log').read_text()
+        self.assertNotIn('Local assembly for flanking', log)
+        self.assertNotIn('Consensus local contigs', log)
+        for from_k, to_k in ((81, 101), (101, 121)):
+            self.assertIn(f'Extract iterative edges from k = {from_k} to {to_k}', log)
+            self.assertTrue((output / f'tmp/flanking/k{to_k}/{to_k}.edges.info').exists())
+        self.assertTrue(fasta(output / 'final.contigs.fa'))
 
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
         output = self.assemble('consensus only flanking', k_list=None, extra=[
-            '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,101,141'])
+            '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,99'])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['flanking_consensus_only'])
         def verify_commands():
@@ -537,7 +570,7 @@ class NativeWorkflowTest(unittest.TestCase):
                           output / f"intermediate_contigs/flanking/k{options['flanking_k_list'][i - 1]}.contigs.fa")
                 self.assertEqual(args[args.index('--contig') + 1], str(source))
                 self.assertEqual('--local_contig' in args, i != 0)
-            self.assertTrue(any(args[args.index('-k') + 1] == '141' for args in graphs))
+            self.assertTrue(any(args[args.index('-k') + 1] == '99' for args in graphs))
         verify_commands()
         self.assertFalse(list((output / 'tmp/flanking').rglob('*.edges.*')))
         # A restarted graph must not pick up old iterative edges even if present.
@@ -1094,7 +1127,8 @@ class NativeWorkflowTest(unittest.TestCase):
                     archive_paths[0].unlink()
                     self.invoke(['--continue', '-o', output])
                     self.assertEqual(archive_paths[0].read_bytes(), saved)
-                    self.assertEqual(fasta(combined_path), combined)
+                    # Parallel reassembly can change IDs without changing the pool's sequences.
+                    self.assertCountEqual(fasta(combined_path).values(), combined.values())
 
     def test_flanking_cut_outs_with_one_or_two_k_values(self):
         for ks in ('21', '21,31'):
