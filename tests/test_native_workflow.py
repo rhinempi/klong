@@ -447,6 +447,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(options['reduction_k_list'], [61])
         self.assertEqual(options['extension_k_list'], [21, 31, 41])
         self.assertEqual(options['flanking_k_list'], [81, 101, 121, 141])
+        self.assertFalse(options['debug_first_flanking_consensus'])
         self.assertFalse(options['reduction_end_anchors'])
         log = (output / 'log').read_text()
         self.assertIn('Reduction k list: [61]', log)
@@ -541,14 +542,69 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_high_flanking_iterative_edges_respect_no_local(self):
         output = self.assemble('high flanking without local', k_list=None, extra=[
-            '--reduction-k-list', '81', '--flanking-k-list', '101,121', '--no-local'])
+            '--reduction-k-list', '81', '--flanking-k-list', '101,121', '--no-local',
+            '--debug-first-flanking-consensus'])
         log = (output / 'log').read_text()
+        self.assertIn('Ignore --debug-first-flanking-consensus because --no-local is set', log)
         self.assertNotIn('Local assembly for flanking', log)
         self.assertNotIn('Consensus local contigs', log)
         for from_k, to_k in ((81, 101), (101, 121)):
             self.assertIn(f'Extract iterative edges from k = {from_k} to {to_k}', log)
             self.assertTrue((output / f'tmp/flanking/k{to_k}/{to_k}.edges.info').exists())
         self.assertTrue(fasta(output / 'final.contigs.fa'))
+
+    def test_debug_first_flanking_consensus_uses_the_pool_and_resumes(self):
+        output = self.assemble('debug first pooled flanking', k_list=None, extra=['--debug-first-flanking-consensus'])
+        log_path = output / 'log'
+        log = log_path.read_text()
+        self.assertTrue(json.loads((output / 'options.json').read_text())['debug_first_flanking_consensus'])
+        self.assertIn('Enable debug consensus for first flanking k = 81', log)
+        self.assertIn('Consensus local contigs for k = 41 -> 81', log)
+        self.assertTrue((output / 'tmp/flanking/k81/flank_mapping/consensus.json').exists())
+        pooled = output / 'intermediate_contigs/flanking/k81.last-assembly'
+        local = Path(str(pooled) + '.local.fa')
+        reference = output / 'tmp/flanking/k81/k81.contig_ends.fa'
+        self.assertEqual(local.read_bytes(), reference.with_suffix('.extended.fa').read_bytes())
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core"' in line]
+        seed, = [args for args in commands if args[1] == 'seq2sdbg' and
+                 args[args.index('--output_prefix') + 1] == str(output / 'tmp/flanking/k81/81')]
+        self.assertEqual(seed[seed.index('--contig') + 1], str(pooled) + '.contigs.fa')
+        self.assertEqual(seed[seed.index('--local_contig') + 1], str(local))
+        self.assertNotIn('--input_prefix', seed)
+        self.assertIn('Local assembly for flanking k = 101 from k = 81', log)
+        self.assertFalse((output / 'tmp/flanking/k101/flank_mapping').exists())
+
+        key = 'flanking/cut-out-graph-k41-to-k81-with-debug-consensus'
+        self.assertTrue(json.loads((output / 'checkpoints.native.json').read_text())[key])
+        (output / 'done').unlink()
+        (output / 'final.contigs.fa').unlink()
+        self.invoke(['--continue', '-o', output])
+        resumed = log_path.read_text()[len(log):]
+        self.assertIn('Reuse native checkpoint: ' + key, resumed)
+        self.assertNotIn('Consensus local contigs for k = 41 -> 81', resumed)
+
+    def test_debug_first_flanking_consensus_in_unpooled_graph_modes(self):
+        for mode, reduction, ks, local_path in (
+                ([], 81, '101,121', 'intermediate_contigs/k81.local.fa'),
+                (['--flanking-end-anchors'], 61, '71,81,101', 'intermediate_contigs/k61.local.fa'),
+                (['--flanking-stitched-anchors'], 61, '71,81', 'tmp/flanking/k71/71.outward.fa')):
+            with self.subTest(mode=mode):
+                first = int(ks.split(',')[0])
+                output = self.assemble(f'debug seed {mode}', k_list=None, extra=mode + [
+                    '--reduction-k-list', reduction, '--flanking-k-list', ks,
+                    '--debug-first-flanking-consensus'])
+                log = (output / 'log').read_text()
+                self.assertIn(f'Consensus local contigs for k = {reduction} -> {first}', log)
+                self.assertTrue((output / f'tmp/flanking/k{first}/flank_mapping/consensus.json').exists())
+                self.assertTrue((output / (local_path + '.info')).exists())
+                commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                            if 'command ' in line and '["--core","seq2sdbg"' in line]
+                seed, = [args for args in commands if args[args.index('--output_prefix') + 1] ==
+                         str(output / f'tmp/flanking/k{first}/{first}')]
+                self.assertEqual(seed[seed.index('--local_contig') + 1], str(output / local_path))
+                self.assertEqual('--input_prefix' in seed, first > 100)
+                self.assertNotIn(f'Local assembly for flanking k = {first} from', log)
 
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
         output = self.assemble('consensus only flanking', k_list=None, extra=[

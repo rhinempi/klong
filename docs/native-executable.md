@@ -109,6 +109,15 @@ rounds through k100 use Minimap2 consensus. Flanking targets above k100 use
 local de Bruijn graph assembly and iterative read edges instead.
 Final contigs are filtered and merged in C++ without shell pipelines.
 
+Use `--debug-first-flanking-consensus` to map FLASH reads to the contigs that
+seed the first flanking graph and include the resulting consensus `.local.fa`.
+For the default schedule, it maps to the pooled reduction and extension
+contigs and writes `k81.last-assembly.local.fa`. If the first target is above
+k100, consensus replaces local assembly at that target but keeps iterative
+edges where the k step supports them. Later rounds are unchanged. The flag is
+off by default and has no effect with `--no-local` or without a preceding
+assembly. As with other options, `--continue` uses the saved setting.
+
 For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and presets retain their
 shared-list behavior: reduction uses entries <=60 and flanking uses the full list.
 A phase-specific list overrides that phase regardless of CLI option order. When
