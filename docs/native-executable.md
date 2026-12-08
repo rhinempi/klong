@@ -116,7 +116,16 @@ contigs and writes `k81.last-assembly.local.fa`. If the first target is above
 k100, consensus replaces local assembly at that target but keeps iterative
 edges where the k step supports them. Later rounds are unchanged. The flag is
 off by default and has no effect with `--no-local` or without a preceding
-assembly. As with other options, `--continue` uses the saved setting.
+assembly. You can enable it for an existing run, even one that already finished:
+
+```sh
+megahit --continue --debug-first-flanking-consensus -o OUT_DIR
+```
+
+This changes the saved setting and rebuilds the first flanking graph and later
+rounds in `OUT_DIR`. Reduction and extension checkpoints are reused when their
+files still exist. If the run cleaned up its scratch files, MEGAHIT rebuilds the
+missing stages. Subsequent continuations keep the new setting.
 
 For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and presets retain their
 shared-list behavior: reduction uses entries <=60 and flanking uses the full list.

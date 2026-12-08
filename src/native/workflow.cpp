@@ -510,12 +510,16 @@ class Driver {
   void setup() {
     if (opt.out_dir.empty()) opt.out_dir = absolute("megahit_out");
     if (opt.out_dir == "/") throw Error("The filesystem root cannot be an output directory");
+    bool enable_seed_consensus = false;
     if (opt.continue_mode) {
       Json saved = read_json(opt.out_dir + "/options.json");
       if (saved.value("workflow_driver", std::string()) != "native-cpp-v1")
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
       std::string output = opt.out_dir;
+      const bool requested_seed_consensus = opt.debug_first_flanking_consensus;
       opt = saved.get<Options>(); opt.out_dir = output; opt.continue_mode = true;
+      enable_seed_consensus = requested_seed_consensus && !opt.debug_first_flanking_consensus;
+      if (enable_seed_consensus) opt.debug_first_flanking_consensus = true;
       if (!saved.contains("reduction_k_list") && !saved.contains("flanking_k_list"))
         opt.legacy_k_list = true;
       // Checkpoints predating this option ran with iterative read edges.
@@ -551,17 +555,20 @@ class Driver {
     Json fingerprint = inputs_signature();
     if (opt.continue_mode && read_json(opt.out_dir + "/options.json").value("input_signatures", Json()) != fingerprint)
       throw Error("Input files changed since the native run; use a fresh output directory");
-    if (!opt.continue_mode) {
-      remove_file(checkpoints());
-      remove_file(opt.out_dir + "/done");
-    }
+    const bool rebuild_flanking_seed = enable_seed_consensus && !opt.no_local &&
+        (!opt.reduction_k_list.empty() || !opt.extension_k_list.empty());
+    if (!opt.continue_mode) remove_file(checkpoints());
     mkdirs(opt.temp_dir); mkdirs(contig_dir()); mkdirs(opt.out_dir + "/tmp");
     logfile.open(opt.out_dir + "/" + (opt.out_prefix.empty() ? "log" : opt.out_prefix + ".log"), std::ios::app);
     if (!logfile) throw Error("Cannot open assembly log");
+    // Drop the old completion marker before saving the new settings.
+    if (!opt.continue_mode || rebuild_flanking_seed) remove_file(opt.out_dir + "/done");
     Json saved = opt; saved["workflow_driver"] = "native-cpp-v1"; saved["input_signatures"] = fingerprint;
     atomic_json(opt.out_dir + "/options.json", saved);
     log("MEGAHIT " PACKAGE_VERSION " native C++ workflow; no Python runtime");
     log("Threads: " + number(opt.num_cpu_threads) + "; memory bytes: " + number(host_mem));
+    if (rebuild_flanking_seed)
+      log("Apply --debug-first-flanking-consensus on continuation; rebuild the first flanking graph and later rounds");
     if (!opt.hw_accel) log("Generic CPU path requested; native kernels use their existing runtime dispatch");
   }
   std::string input_path(const std::string &path, const std::string &type, size_t index) const {

@@ -606,6 +606,45 @@ class NativeWorkflowTest(unittest.TestCase):
                 self.assertEqual('--input_prefix' in seed, first > 100)
                 self.assertNotIn(f'Local assembly for flanking k = {first} from', log)
 
+    def test_debug_first_flanking_consensus_can_be_enabled_on_continue(self):
+        for keep in (True, False):
+            with self.subTest(keep_tmp=keep):
+                output = self.assemble(f'enable seed consensus on continue {keep}', k_list=None, keep=keep, extra=[
+                    '--reduction-k-list', '61', '--extension-k-list', '21,31,41', '--flanking-k-list', '81,101'])
+                log = output / 'log'
+                options = output / 'options.json'
+                mapping = output / 'tmp/flanking/k81/flank_mapping/consensus.json'
+                local = output / 'intermediate_contigs/flanking/k81.last-assembly.local.fa'
+                extension = output / 'intermediate_contigs/extension/k41.contigs.fa'
+                mtime = extension.stat().st_mtime_ns
+                self.assertTrue((output / 'done').exists())
+                self.assertFalse(json.loads(options.read_text())['debug_first_flanking_consensus'])
+                self.assertFalse(mapping.exists())
+
+                start = log.stat().st_size
+                self.invoke(['--continue', '--debug-first-flanking-consensus', '-o', output])
+                resumed = log.read_bytes()[start:].decode()
+                self.assertIn('Consensus local contigs for k = 41 -> 81', resumed)
+                self.assertIn('Assemble contigs from SdBG for k = 101', resumed)
+                self.assertTrue(mapping.exists())
+                self.assertTrue(Path(str(local) + '.info').exists())
+                self.assertTrue((output / 'done').exists())
+                self.assertTrue(json.loads(options.read_text())['debug_first_flanking_consensus'])
+                state = json.loads((output / 'checkpoints.native.json').read_text())
+                key = 'flanking/cut-out-graph-k41-to-k81'
+                self.assertTrue(state[key + '-with-debug-consensus'])
+                self.assertNotIn(key + '-without-consensus', state)
+                if keep:
+                    self.assertIn('Reuse native checkpoint: extension/assemble-k41', resumed)
+                    self.assertEqual(extension.stat().st_mtime_ns, mtime)
+                else:
+                    self.assertIn('Convert reads to binary library', resumed)
+
+                start = log.stat().st_size
+                self.invoke(['--continue', '-o', output])
+                self.assertIn('Assembly already completed:', log.read_bytes()[start:].decode())
+                self.assertTrue(json.loads(options.read_text())['debug_first_flanking_consensus'])
+
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
         output = self.assemble('consensus only flanking', k_list=None, extra=[
             '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,99'])
