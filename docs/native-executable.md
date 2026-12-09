@@ -125,7 +125,9 @@ megahit --continue --debug-first-flanking-consensus -o OUT_DIR
 This changes the saved setting and rebuilds the first flanking graph and later
 rounds in `OUT_DIR`. Reduction and extension checkpoints are reused when their
 files still exist. If the run cleaned up its scratch files, MEGAHIT rebuilds the
-missing stages. Subsequent continuations keep the new setting.
+missing stages. Subsequent continuations keep the new setting unless explicitly
+overridden. Use `--continue --no-debug-first-flanking-consensus -o OUT_DIR`
+to turn it back off. Omitting both flags preserves the saved value.
 
 For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and presets retain their
 shared-list behavior: reduction uses entries <=60 and flanking uses the full list.
@@ -133,8 +135,10 @@ A phase-specific list overrides that phase regardless of CLI option order. When
 choosing a custom schedule or an explicit flanking anchor mode, include
 `--extension-k-list` to run a separate extension phase; omitting it skips extension.
 Explicit phase lists and the new defaults are not shortened based on read length.
-All three lists are saved in `options.json`; continuation restores them. Older native
-runs without these fields retain their historical shared-list behavior.
+All three lists are saved in `options.json`; continuation restores lists not
+overridden on the command line. A new shared list replaces the saved reduction
+and flanking lists unless a phase-specific list is also passed for that phase.
+Older native runs without these fields retain their historical shared-list behavior.
 
 Mercy k-mers are off by default. Pass `--mercy` to add them to the first
 flanking graph only. No new mercy edges are added in reduction, extension,
@@ -142,7 +146,7 @@ or later flanking rounds. The first flanking build uses read-counted edges
 at that k as a lookup for rescue; in consensus-only mode those solid
 read-counted edges are not imported into the graph. Use `--no-mercy` to
 disable rescue explicitly. `--min-count 1` always disables mercy, and
-`--continue` uses the saved setting.
+`--continue` uses the saved setting unless `--mercy` or `--no-mercy` is passed.
 
 ### Experimental End Anchors
 
@@ -392,8 +396,39 @@ output directory to rebuild them with this behavior.
 
 Native runs write `options.json` with `workflow_driver: native-cpp-v1` and
 `checkpoints.native.json`. Resume validates input paths, sizes, and modification
-times, then reuses completed stages with existing outputs. A missing stage output
-causes that stage and subsequent stages to rerun. Stage artifacts are retained
+times, then reuses completed stages with existing outputs:
+
+```sh
+megahit --continue -o OUT_DIR
+```
+
+Explicit options override saved values; omitted options keep their saved values.
+Resource options such as `-t` and `-m` apply to any remaining work and do not
+invalidate completed stages. Changes that affect assembly results invalidate
+dependent checkpoints, even when the previous run finished. For example:
+
+```sh
+megahit --continue -o OUT_DIR -t 16 --flanking-k-list 81,101,121,141,161 --prune-depth 1
+```
+
+Changing the final flanking k can also change the minimum standalone contig
+length in earlier assembly rounds. MEGAHIT reruns those rounds if that threshold
+changes. Use a fresh output directory to change read libraries or move the
+temporary workspace.
+
+For example, if flanking k21 assembled successfully but
+`intermediate_contigs/flanking/k21.local.fa` or its `.info` is missing, resume
+keeps the k21 assembly and starts with its consensus step. Existing read
+mappings are reused if they still match the reference and queries. The log
+names the first stage being rerun and any missing output that triggered it.
+New assemblies also write a `kN.assembly-complete.json` receipt after the
+assembler exits successfully. If the driver was interrupted before marking
+that assembly checkpoint, it can recover the assembly when the preceding
+checkpoints and the receipt's assembly arguments, graph and output signatures still match.
+Incomplete or changed outputs are not recovered from a receipt.
+
+A missing stage output causes that stage and subsequent stages to rerun.
+Stage artifacts are retained
 until successful final cleanup for resume safety; peak temporary disk usage can
 therefore be higher than with the historical per-round cleanup. `--keep-tmp-files`
 preserves all scratch; otherwise exported consensus/mapping/merged FASTA files

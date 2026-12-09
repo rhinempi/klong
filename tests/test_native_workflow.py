@@ -645,6 +645,71 @@ class NativeWorkflowTest(unittest.TestCase):
                 self.assertIn('Assembly already completed:', log.read_bytes()[start:].decode())
                 self.assertTrue(json.loads(options.read_text())['debug_first_flanking_consensus'])
 
+                start = log.stat().st_size
+                self.invoke(['--continue', '--no-debug-first-flanking-consensus', '-o', output])
+                resumed = log.read_bytes()[start:].decode()
+                self.assertIn('Skip alignment and consensus for flanking k = 81', resumed)
+                self.assertNotIn('Consensus local contigs for k = 41 -> 81', resumed)
+                self.assertFalse(json.loads(options.read_text())['debug_first_flanking_consensus'])
+                state = json.loads((output / 'checkpoints.native.json').read_text())
+                self.assertTrue(state[key + '-without-consensus'])
+                self.assertNotIn(key + '-with-debug-consensus', state)
+
+    def test_continue_overrides_resources_schedule_and_pruning(self):
+        output = self.assemble('override saved settings', k_list=None, extra=[
+            '--reduction-k-list', '51', '--extension-k-list', '21,31', '--flanking-k-list', '61,101'])
+        log, options = output / 'log', output / 'options.json'
+        intermediate = output / 'intermediate_contigs'
+        first = intermediate / 'k51.contigs.fa'
+        extension = intermediate / 'extension/k31.contigs.fa'
+        original_mtimes = (first.stat().st_mtime_ns, extension.stat().st_mtime_ns)
+
+        def resume(*args):
+            start = log.stat().st_size
+            self.invoke(['--continue', '-o', output, *args])
+            self.assertTrue((output / 'done').exists())
+            return log.read_bytes()[start:].decode()
+
+        self.assertIn('Assembly already completed:', resume('-t', '1', '-m', '1073741824'))
+        saved = json.loads(options.read_text())
+        self.assertEqual(saved['num_cpu_threads'], 1)
+        self.assertEqual(saved['memory'], 1073741824)
+
+        resumed = resume('--flanking-k-list', '61,101,121')
+        self.assertIn('Reuse native checkpoint: extension/assemble-k31', resumed)
+        self.assertIn('Assemble contigs from SdBG for k = 121', resumed)
+        self.assertEqual((first.stat().st_mtime_ns, extension.stat().st_mtime_ns), original_mtimes)
+        self.assertEqual(json.loads(options.read_text())['flanking_k_list'], [61, 101, 121])
+
+        resumed = resume('--prune-depth', '1')
+        self.assertIn('Reuse native checkpoint: count-k51', resumed)
+        self.assertIn('Reuse native checkpoint: sequence-graph-k51', resumed)
+        self.assertIn('Assemble contigs from SdBG for k = 51', resumed)
+        self.assertNotIn('Recover completed native stage from outputs: assemble-reverse-reduction-k51', resumed)
+        self.assertNotEqual(first.stat().st_mtime_ns, original_mtimes[0])
+        commands = [json.loads(line[line.index('["--core"'):]) for line in resumed.splitlines()
+                    if 'command ' in line and '["--core","assemble",' in line]
+        self.assertTrue(commands)
+        for args in commands:
+            self.assertEqual(args[args.index('--min_depth') + 1], '1')
+            self.assertEqual(args[args.index('-t') + 1], '1')
+        self.assertEqual(json.loads(options.read_text())['prune_depth'], 1)
+
+        before = options.read_bytes()
+        result = self.invoke(['--continue', '-o', output, '-r', self.first], check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot change read libraries', result.stderr)
+        self.assertEqual(options.read_bytes(), before)
+
+    def test_continue_shared_k_list_replaces_saved_schedule(self):
+        output = self.assemble('override shared k list', k_list=None, extra=[
+            '--reduction-k-list', '61', '--flanking-k-list', '61,81'])
+        self.invoke(['--continue', '-o', output, '--k-list', '51,61,81', '--flanking-k-list', '71,81'])
+        options = json.loads((output / 'options.json').read_text())
+        self.assertEqual(options['reduction_k_list'], [51])
+        self.assertEqual(options['flanking_k_list'], [71, 81])
+        self.assertTrue((output / 'intermediate_contigs/flanking/k81.contigs.fa').exists())
+
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
         output = self.assemble('consensus only flanking', k_list=None, extra=[
             '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,99'])
@@ -1672,6 +1737,69 @@ class NativeWorkflowTest(unittest.TestCase):
         result = self.invoke(['-r', corrupt, '--k-list', '21', '-m', '200000000', '-t', '1', '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((output / 'done').exists())
+
+    def test_continue_from_missing_flanking_consensus(self):
+        output = self.assemble('resume before flanking consensus', k_list=None, extra=[
+            '--reduction-k-list', '51', '--flanking-k-list', '21,31'])
+        flanking = output / 'intermediate_contigs/flanking'
+        contigs = flanking / 'k21.contigs.fa'
+        local = flanking / 'k21.local.fa'
+        mapping = output / 'tmp/flanking/k21/flank_mapping'
+        checkpoint = output / 'checkpoints.native.json'
+        assembly_stage = 'flanking/assemble-k21'
+        consensus_stage = 'flanking/consensus-local-read-support-primary-580-all-flash-v10-k21-k31'
+        log = output / 'log'
+        original_contigs = contigs.read_bytes()
+        original_mtime = contigs.stat().st_mtime_ns
+        self.assertTrue(original_contigs)
+
+        def resume():
+            (output / 'done').unlink()
+            local.unlink()
+            Path(str(local) + '.info').unlink()
+            start = log.stat().st_size
+            result = self.invoke(['--continue', '-o', output], check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((output / 'done').exists())
+            self.assertTrue(local.exists())
+            self.assertTrue(Path(str(local) + '.info').exists())
+            self.assertTrue(json.loads(checkpoint.read_text())[assembly_stage])
+            self.assertTrue(json.loads(checkpoint.read_text())[consensus_stage])
+            return log.read_bytes()[start:].decode()
+
+        # k21 finished, but work on its consensus has not started yet.
+        shutil.rmtree(mapping)
+        resumed = resume()
+        self.assertIn(f'Reuse native checkpoint: {assembly_stage}', resumed)
+        self.assertIn(f'Resume at native stage: {consensus_stage} (missing {local})', resumed)
+        self.assertIn('Map assembly reads to k = 21 contig ends', resumed)
+        self.assertIn('Build outward contig-end consensus at k = 21', resumed)
+        self.assertIn('Assemble contigs from SdBG for k = 31', resumed)
+        self.assertNotIn('Assemble contigs from SdBG for k = 21', resumed)
+        self.assertEqual(contigs.stat().st_mtime_ns, original_mtime)
+
+        def lose_assembly_checkpoint():
+            state = json.loads(checkpoint.read_text())
+            del state[assembly_stage]
+            checkpoint.write_text(json.dumps(state))
+
+        # The assembler finished, but the driver did not mark that checkpoint yet.
+        lose_assembly_checkpoint()
+        resumed = resume()
+        self.assertIn(f'Recover completed native stage from outputs: {assembly_stage}', resumed)
+        self.assertIn('Reuse contig-end mappings for k = 21', resumed)
+        self.assertNotIn('Assemble contigs from SdBG for k = 21', resumed)
+        self.assertEqual(contigs.stat().st_mtime_ns, original_mtime)
+        self.assertEqual(contigs.read_bytes(), original_contigs)
+
+        # A completion receipt cannot make modified output safe to reuse.
+        lose_assembly_checkpoint()
+        Path(str(contigs) + '.info').write_text('interrupted write\n')
+        resumed = resume()
+        self.assertIn(f'Resume at native stage: {assembly_stage} (no completion record)', resumed)
+        self.assertNotIn(f'Recover completed native stage from outputs: {assembly_stage}', resumed)
+        self.assertIn('Assemble contigs from SdBG for k = 21', resumed)
+        self.assertNotEqual(Path(str(contigs) + '.info').read_text(), 'interrupted write\n')
 
     def test_failed_rerun_invalidates_old_checkpoint_tail(self):
         output = self.assemble('resume invalidation')

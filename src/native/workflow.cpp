@@ -116,6 +116,7 @@ Assembly:
   --flanking-consensus-only    Skip iterative edges in extension and flanking through k100 [default]
   --flanking-read-edges        Also include iterative edges in extension and flanking through k100
   --debug-first-flanking-consensus  Use Minimap2 consensus in the first flanking graph [off]
+  --no-debug-first-flanking-consensus  Disable first-round consensus, including on resume
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
   --flanking-stitched-anchors  Opt into the older stitched-anchor workflow
   --anchor-graph-report        Report exact paths in the cleaned SdBG without changing restoration
@@ -146,7 +147,7 @@ Resources and output:
   --mem-flag N                 Graph builder memory mode [1]
   -o, --out-dir DIR            [./megahit_out]
   --out-prefix NAME --tmp-dir DIR --keep-tmp-files
-  --continue                   Resume this native driver's checkpoints
+  --continue                   Resume checkpoints; explicit options override saved values
   --force --verbose --test --no-human-readable-output
   -h, --help  -v, --version
 
@@ -159,9 +160,11 @@ Native checkpoints are separate from legacy Python checkpoints. Use a fresh
 output directory when switching from the legacy driver.
 )";
 
-Options parse(int argc, char **argv) {
-  Options opt;
+Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = true) {
   if (argc == 1) throw Error(help);
+  Args pe1, pe2, pe12, se;
+  bool preset_requested = false, shared_list_requested = false, min_count_requested = false;
+  bool reduction_list_requested = false, flanking_list_requested = false;
   for (int i = 1; i < argc; ++i) {
     std::string key = argv[i], attached;
     if (key.compare(0, 2, "--") == 0) {
@@ -176,14 +179,14 @@ Options parse(int argc, char **argv) {
     auto inputs = [&](Args &dest) { for (const auto &path : split(value())) dest.push_back(absolute(path)); };
     if (key == "-h" || key == "--help") { std::cout << help; std::exit(0); }
     else if (key == "-v" || key == "--version") { std::cout << "MEGAHIT " PACKAGE_VERSION " (native)\n"; std::exit(0); }
-    else if (key == "-1") inputs(opt.pe1);
-    else if (key == "-2") inputs(opt.pe2);
-    else if (key == "--12") inputs(opt.pe12);
-    else if (key == "-r" || key == "--read") inputs(opt.se);
+    else if (key == "-1") inputs(pe1);
+    else if (key == "-2") inputs(pe2);
+    else if (key == "--12") inputs(pe12);
+    else if (key == "-r" || key == "--read") inputs(se);
     else if (key == "-o" || key == "--out-dir") opt.out_dir = absolute(value());
     else if (key == "--tmp-dir") opt.temp_dir = absolute(value());
     else if (key == "--out-prefix") opt.out_prefix = value();
-    else if (key == "--presets") opt.presets = value();
+    else if (key == "--presets") { opt.presets = value(); preset_requested = true; }
     else if (key == "--merge-index") {
       opt.merge_index = value();
       if (opt.merge_index != "fm" && opt.merge_index != "hash") throw Error("--merge-index must be fm or hash");
@@ -200,7 +203,7 @@ Options parse(int argc, char **argv) {
     else if (key == "-t" || key == "--num-cpu-threads") opt.num_cpu_threads = integer(value());
     else if (key == "-m" || key == "--memory") opt.memory = real(value());
     else if (key == "--min-contig-len") opt.min_contig_len = integer(value());
-    else if (key == "--min-count") opt.min_count = integer(value());
+    else if (key == "--min-count") { opt.min_count = integer(value()); min_count_requested = true; }
     else if (key == "--mem-flag") opt.mem_flag = integer(value());
     else if (key == "--flash-min-workers") opt.flash_min_workers = integer(value());
     else if (key == "--flash-min-overlap") opt.flash_min_overlap = integer(value());
@@ -210,17 +213,19 @@ Options parse(int argc, char **argv) {
     else if (key == "--reduction-k-list" || key == "--extension-k-list" || key == "--flanking-k-list") {
       auto &list = key == "--reduction-k-list" ? opt.reduction_k_list :
                    key == "--extension-k-list" ? opt.extension_k_list : opt.flanking_k_list;
-      if (key == "--reduction-k-list") opt.reduction_k_list_set = true;
-      else if (key == "--flanking-k-list") opt.flanking_k_list_set = true;
+      if (key == "--reduction-k-list") opt.reduction_k_list_set = reduction_list_requested = true;
+      else if (key == "--flanking-k-list") opt.flanking_k_list_set = flanking_list_requested = true;
       list.clear(); for (const auto &k : split(value())) list.push_back(integer(k));
       if (list.empty()) throw Error(key + " cannot be empty");
       opt.auto_k = false;
     }
     else if (key == "--k-list") {
+      shared_list_requested = true;
       opt.legacy_k_list = true;
       opt.k_list.clear(); for (const auto &k : split(value())) opt.k_list.push_back(integer(k));
       std::sort(opt.k_list.begin(), opt.k_list.end()); opt.auto_k = false; opt.set_list_by_min_max_step = false;
     } else if (key == "--k-min" || key == "--k-max" || key == "--k-step") {
+      shared_list_requested = true;
       opt.legacy_k_list = true;
       int k = integer(value());
       if (key == "--k-min") opt.k_min = k;
@@ -245,6 +250,7 @@ Options parse(int argc, char **argv) {
     else if (key == "--flanking-consensus-only") opt.flanking_consensus_only = true;
     else if (key == "--flanking-read-edges") opt.flanking_consensus_only = false;
     else if (key == "--debug-first-flanking-consensus") opt.debug_first_flanking_consensus = true;
+    else if (key == "--no-debug-first-flanking-consensus") opt.debug_first_flanking_consensus = false;
     else if (key == "--flanking-end-anchors") opt.flanking_end_anchors = true;
     else if (key == "--flanking-stitched-anchors") opt.flanking_stitched_anchors = true;
     else if (key == "--reduction-end-anchors") opt.reduction_end_anchors = true;
@@ -270,12 +276,36 @@ Options parse(int argc, char **argv) {
     else if (key == "--test") opt.test_mode = true;
     else if (key == "--debug-assembly") opt.debug_assembly = true;
     else if (key == "--no-human-readable-output") {}
-    else if (key == "--cpu-only" || key == "--no-low-local" || key == "--use-gpu")
-      std::cerr << "Ignoring deprecated option " << key << '\n';
+    else if (key == "--cpu-only" || key == "--no-low-local" || key == "--use-gpu") {
+      if (warn_deprecated) std::cerr << "Ignoring deprecated option " << key << '\n';
+    }
     else if (key == "--max-read-len" || key == "--gpu-mem" || key == "-l") {
-      value(); std::cerr << "Ignoring deprecated option " << key << '\n';
+      value();
+      if (warn_deprecated) std::cerr << "Ignoring deprecated option " << key << '\n';
     } else throw Error("Unknown option: " + key);
     if (!attached.empty()) throw Error("Unexpected value for " + key);
+  }
+  if (!pe1.empty()) opt.pe1 = std::move(pe1);
+  if (!pe2.empty()) opt.pe2 = std::move(pe2);
+  if (!pe12.empty()) opt.pe12 = std::move(pe12);
+  if (!se.empty()) opt.se = std::move(se);
+  if (shared_list_requested || preset_requested) {
+    opt.reduction_k_list_set = reduction_list_requested;
+    opt.flanking_k_list_set = flanking_list_requested;
+    if (!reduction_list_requested) opt.reduction_k_list.clear();
+    if (!flanking_list_requested) opt.flanking_k_list.clear();
+  }
+  if (preset_requested) {
+    if (opt.presets != "meta-sensitive" && opt.presets != "meta-large")
+      throw Error("Unknown preset: " + opt.presets);
+    if (!min_count_requested) opt.min_count = 1;
+    if (!shared_list_requested) {
+      opt.legacy_k_list = true;
+      opt.auto_k = !opt.reduction_k_list_set && opt.extension_k_list.empty() && !opt.flanking_k_list_set;
+      opt.set_list_by_min_max_step = opt.presets == "meta-large";
+      if (opt.set_list_by_min_max_step) { opt.k_min = 27; opt.k_max = 127; opt.k_step = 10; }
+      else opt.k_list = {21,29,39,49,59,69,79,89,99,109,119,129,141};
+    }
   }
   return opt;
 }
@@ -370,18 +400,37 @@ class Driver {
     logfile.flush();
     run(executable, command, [&](const std::string &line) { log(line, verbose); }, stdout_path);
   }
-  void checkpoint(const std::string &name, const Args &outputs, const std::function<void()> &action) {
-    std::string key = phase() + name;
-    bool valid = opt.continue_mode && resume_valid && completed.value(key, false);
-    for (const auto &path : outputs) if (!exists(path)) valid = false;
-    if (valid) { visited[key] = true; log("Reuse native checkpoint: " + key); return; }
+  void checkpoint(const std::string &name, const Args &outputs, const std::function<void()> &action,
+                  const std::function<bool()> &recover = {}) {
+    const std::string key = phase() + name;
+    if (opt.continue_mode && resume_valid) {
+      const auto missing = std::find_if(outputs.begin(), outputs.end(), [](const std::string &path) {
+        return !exists(path) || directory(path);
+      });
+      if (missing == outputs.end()) {
+        if (completed.value(key, false)) {
+          visited[key] = true;
+          log("Reuse native checkpoint: " + key);
+          return;
+        }
+        if (recover && recover()) {
+          completed[key] = visited[key] = true;
+          atomic_json(checkpoints(), completed);
+          log("Recover completed native stage from outputs: " + key);
+          return;
+        }
+      }
+      log("Resume at native stage: " + key +
+          (missing == outputs.end() ? " (no completion record)" : " (missing " + *missing + ")"));
+    }
     if (opt.continue_mode) resume_valid = false;
     // Invalidate the old tail before work starts, so a failed rerun cannot
     // mistake partial files for outputs of an older completed checkpoint.
     completed = visited;
     atomic_json(checkpoints(), completed);
     action();
-    for (const auto &path : outputs) if (!exists(path)) throw Error("Stage did not produce " + path);
+    for (const auto &path : outputs)
+      if (!exists(path) || directory(path)) throw Error("Stage did not produce " + path);
     visited[key] = true;
     completed = visited;
     atomic_json(checkpoints(), completed);
@@ -411,15 +460,6 @@ class Driver {
     if (!input_workspace.empty()) { remove_tree(input_workspace); input_workspace.clear(); }
   }
   void validate() {
-    if (!opt.presets.empty()) {
-      opt.auto_k = !opt.reduction_k_list_set && opt.extension_k_list.empty() && !opt.flanking_k_list_set;
-      opt.legacy_k_list = true; opt.min_count = 1;
-      if (opt.presets == "meta-sensitive") {
-        opt.k_list = {21,29,39,49,59,69,79,89,99,109,119,129,141}; opt.set_list_by_min_max_step = false;
-      } else if (opt.presets == "meta-large") {
-        opt.k_min = 27; opt.k_max = 127; opt.k_step = 10; opt.set_list_by_min_max_step = true;
-      } else throw Error("Unknown preset: " + opt.presets);
-    }
     if (opt.set_list_by_min_max_step) {
       if (opt.k_step <= 0 || opt.k_step > 28 || opt.k_step % 2 || opt.k_min > opt.k_max ||
           opt.k_min < 15 || opt.k_max > static_cast<int>(kMaxK) || opt.k_min % 2 == 0 || opt.k_max % 2 == 0)
@@ -507,29 +547,94 @@ class Driver {
       }
     return result;
   }
-  void setup() {
+  enum class Rebuild { None, Final, Flanking, Extension, Assembly, Counts, Reads };
+  static int standalone_minimum(const Options &options) {
+    const int k = options.flanking_k_list.back();
+    if (options.max_tip_len >= 0) return std::max(options.max_tip_len + k - 1, options.min_contig_len);
+    return std::max(std::min(k * 3 - 1, int(options.min_contig_len * 1.5)), options.min_contig_len);
+  }
+  static int reduction_anchor_length(const Options &options) {
+    return std::max({100, options.flanking_k_list.back(), options.reduction_k_list.back(),
+                     options.extension_k_list.empty() ? 0 : options.extension_k_list.back()});
+  }
+  Rebuild resume_rebuild(const Options &previous, const Args &changes) const {
+    auto changed = [&](std::initializer_list<const char *> keys) {
+      for (const auto *key : keys) if (std::find(changes.begin(), changes.end(), key) != changes.end()) return true;
+      return false;
+    };
+    if (changed({"merge_pairs", "flash_min_overlap", "flash_max_overlap", "flash_max_mismatch_density",
+                 "flash_phred_offset"})) return Rebuild::Reads;
+    const bool extension = !opt.extension_k_list.empty(), reduction = !opt.reduction_k_list.empty();
+    const bool flanking_schedule = changed({"flanking_k_list"});
+    if (changed({"min_count", "kmin_1pass", "reduction_k_list"}) ||
+        (opt.legacy_k_list && (opt.auto_k || previous.auto_k) && changed({"k_list", "auto_k", "legacy_k_list"})) ||
+        (!reduction && changed({"extension_k_list"})) ||
+        (!reduction && !extension && (flanking_schedule || changed({"no_mercy"}))))
+      return Rebuild::Counts;
+    const bool anchor_options = changed({"anchor_graph_report", "anchor_graph_thread",
+                                         "anchor_min_identity", "anchor_max_mismatches"});
+    if (changed({"min_contig_len", "max_tip_len", "bubble_level", "merge_len", "merge_similar", "prune_level",
+                 "prune_depth", "cleaning_rounds", "disconnect_ratio", "low_local_ratio", "reduction_end_anchors"}) ||
+        previous.flanking_k_list.empty() || standalone_minimum(previous) != standalone_minimum(opt) ||
+        (reduction && opt.reduction_end_anchors &&
+         (anchor_options || reduction_anchor_length(previous) != reduction_anchor_length(opt))))
+      return Rebuild::Assembly;
+    if (changed({"extension_k_list"}) || (extension && changed({"flanking_consensus_only", "no_local"})))
+      return Rebuild::Extension;
+    if (flanking_schedule || anchor_options || changed({"flanking_end_anchors", "flanking_stitched_anchors",
+        "flanking_consensus_only", "no_local", "no_mercy"}) ||
+        ((extension || reduction) && !opt.no_local && changed({"debug_first_flanking_consensus"})))
+      return extension || reduction ? Rebuild::Flanking : Rebuild::Assembly;
+    return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
+  }
+  void invalidate_checkpoints(Rebuild from) {
+    const auto starts = [](const std::string &key, const char *prefix) { return key.find(prefix) == 0; };
+    const auto first_k = number(initial_k());
+    for (auto it = completed.begin(); it != completed.end();) {
+      const auto &key = it.key();
+      const bool flanking = starts(key, "flanking/"), extension = starts(key, "extension/");
+      const auto stage = key.substr(flanking ? 9 : extension ? 10 : 0);
+      bool keep = false;
+      if (from != Rebuild::Reads && (key == "read-library" || key == "flash-assembly-inputs-v2")) keep = true;
+      else if (from == Rebuild::Assembly)
+        keep = !flanking && (starts(stage, "count-k") || starts(stage, "reduce-counted-") ||
+               starts(stage, "reverse-reduction-start-graph-") || stage == "sequence-graph-k" + first_k ||
+               stage == "sequence-graph-no-mercy-k" + first_k || stage == "first-one-pass");
+      else if (from == Rebuild::Extension) keep = !flanking && !extension && !starts(stage, "final-contigs-");
+      else if (from == Rebuild::Flanking) keep = !flanking && !starts(stage, "final-contigs-");
+      else if (from == Rebuild::Final) keep = !starts(stage, "final-contigs-");
+      if (keep) ++it;
+      else it = completed.erase(it);
+    }
+    atomic_json(checkpoints(), completed);
+  }
+  void setup(int argc, char **argv) {
     if (opt.out_dir.empty()) opt.out_dir = absolute("megahit_out");
     if (opt.out_dir == "/") throw Error("The filesystem root cannot be an output directory");
-    bool enable_seed_consensus = false;
+    Options previous;
+    Json saved_run;
     if (opt.continue_mode) {
-      Json saved = read_json(opt.out_dir + "/options.json");
-      if (saved.value("workflow_driver", std::string()) != "native-cpp-v1")
+      saved_run = read_json(opt.out_dir + "/options.json");
+      if (saved_run.value("workflow_driver", std::string()) != "native-cpp-v1")
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
-      std::string output = opt.out_dir;
-      const bool requested_seed_consensus = opt.debug_first_flanking_consensus;
-      opt = saved.get<Options>(); opt.out_dir = output; opt.continue_mode = true;
-      enable_seed_consensus = requested_seed_consensus && !opt.debug_first_flanking_consensus;
-      if (enable_seed_consensus) opt.debug_first_flanking_consensus = true;
-      if (!saved.contains("reduction_k_list") && !saved.contains("flanking_k_list"))
-        opt.legacy_k_list = true;
+      previous = saved_run.get<Options>();
+      previous.out_dir = opt.out_dir;
+      if (!saved_run.contains("reduction_k_list") && !saved_run.contains("flanking_k_list"))
+        previous.legacy_k_list = true;
       // Checkpoints predating this option ran with iterative read edges.
-      if (!saved.contains("flanking_consensus_only")) opt.flanking_consensus_only = false;
-      if (!saved.contains("flanking_stitched_anchors") && opt.flanking_end_anchors) {
-        opt.flanking_end_anchors = false;
-        opt.flanking_stitched_anchors = true;
+      if (!saved_run.contains("flanking_consensus_only")) previous.flanking_consensus_only = false;
+      if (!saved_run.contains("flanking_stitched_anchors") && previous.flanking_end_anchors) {
+        previous.flanking_end_anchors = false;
+        previous.flanking_stitched_anchors = true;
       }
       // Native runs predating this option used Bloom deduplication.
-      if (!saved.contains("merge_dedup")) opt.merge_dedup = "bloom";
+      if (!saved_run.contains("merge_dedup")) previous.merge_dedup = "bloom";
+      opt = parse(argc, argv, previous, false);
+      if (opt.temp_dir == parent(previous.temp_dir) && base(previous.temp_dir).find("megahit_tmp_") == 0)
+        opt.temp_dir = previous.temp_dir;
+      if (opt.pe1 != previous.pe1 || opt.pe2 != previous.pe2 || opt.pe12 != previous.pe12 ||
+          opt.se != previous.se || opt.test_mode != previous.test_mode || opt.temp_dir != previous.temp_dir)
+        throw Error("Cannot change read libraries, test mode, or the temporary directory on --continue; use a fresh output directory");
       if (exists(checkpoints())) completed = read_json(checkpoints());
     } else {
       if (exists(opt.out_dir) && !opt.force_overwrite) throw Error("Output directory already exists: " + opt.out_dir);
@@ -553,22 +658,29 @@ class Driver {
     if (opt.pe1.size() != opt.pe2.size()) throw Error("Number of paired-end files does not match");
     if (opt.pe1.empty() && opt.pe12.empty() && opt.se.empty()) throw Error("No read libraries provided");
     Json fingerprint = inputs_signature();
-    if (opt.continue_mode && read_json(opt.out_dir + "/options.json").value("input_signatures", Json()) != fingerprint)
+    if (opt.continue_mode && saved_run.value("input_signatures", Json()) != fingerprint)
       throw Error("Input files changed since the native run; use a fresh output directory");
-    const bool rebuild_flanking_seed = enable_seed_consensus && !opt.no_local &&
-        (!opt.reduction_k_list.empty() || !opt.extension_k_list.empty());
+    Json saved = opt;
+    Args changes;
+    if (opt.continue_mode) {
+      const Json before = previous;
+      for (auto it = saved.begin(); it != saved.end(); ++it)
+        if (before.at(it.key()) != it.value()) changes.push_back(it.key());
+    }
+    const auto rebuild = opt.continue_mode ? resume_rebuild(previous, changes) : Rebuild::None;
     if (!opt.continue_mode) remove_file(checkpoints());
     mkdirs(opt.temp_dir); mkdirs(contig_dir()); mkdirs(opt.out_dir + "/tmp");
     logfile.open(opt.out_dir + "/" + (opt.out_prefix.empty() ? "log" : opt.out_prefix + ".log"), std::ios::app);
     if (!logfile) throw Error("Cannot open assembly log");
-    // Drop the old completion marker before saving the new settings.
-    if (!opt.continue_mode || rebuild_flanking_seed) remove_file(opt.out_dir + "/done");
-    Json saved = opt; saved["workflow_driver"] = "native-cpp-v1"; saved["input_signatures"] = fingerprint;
+    // Persist invalidation before changing options so interrupted resumes cannot reuse an old tail.
+    if (!opt.continue_mode || rebuild != Rebuild::None) remove_file(opt.out_dir + "/done");
+    if (rebuild != Rebuild::None) invalidate_checkpoints(rebuild);
+    saved["workflow_driver"] = "native-cpp-v1"; saved["input_signatures"] = fingerprint;
     atomic_json(opt.out_dir + "/options.json", saved);
     log("MEGAHIT " PACKAGE_VERSION " native C++ workflow; no Python runtime");
     log("Threads: " + number(opt.num_cpu_threads) + "; memory bytes: " + number(host_mem));
-    if (rebuild_flanking_seed)
-      log("Apply --debug-first-flanking-consensus on continuation; rebuild the first flanking graph and later rounds");
+    if (!changes.empty()) log("Updated continuation settings: " + Json(changes).dump());
+    if (rebuild != Rebuild::None) log("Invalidated native checkpoints affected by the new settings");
     if (!opt.hw_accel) log("Generic CPU path requested; native kernels use their existing runtime dispatch");
   }
   std::string input_path(const std::string &path, const std::string &type, size_t index) const {
@@ -824,41 +936,56 @@ class Driver {
     const bool final_round = in_final_phase && k == final_k;
     std::string prefix = anchor_output.empty() ? contig(k) : anchor_output;
     Args outputs{prefix + ".contigs.fa", prefix + ".contigs.fa.info",
-                 prefix + ".bubble_seq.fa", prefix + ".bubble_seq.fa.info"};
+                 prefix + ".bubble_seq.fa", prefix + ".bubble_seq.fa.info",
+                 prefix + ".final.contigs.fa", prefix + ".final.contigs.fa.info"};
+    if (opt.prune_level >= 1) outputs.insert(outputs.end(), {prefix + ".addi.fa", prefix + ".addi.fa.info"});
     const std::string graph_report = (opt.anchor_graph_report || opt.anchor_graph_thread) && !anchor_source.empty() ?
         contig(k) + ".anchor-graph-paths.tsv" : "";
     const std::string threaded = opt.anchor_graph_thread && !anchor_source.empty() ?
         contig(k) + ".anchor-threaded.fa" : "";
     if (!graph_report.empty()) outputs.push_back(graph_report);
     if (!threaded.empty()) outputs.push_back(threaded);
-    const std::string stage = !anchor_output.empty() ? "assemble-anchor-unitigs-k" :
-                              reducing ? "assemble-reverse-reduction-k" : "assemble-k";
-    checkpoint(stage + number(k), outputs, [&]() {
+    const std::string stage = std::string(!anchor_output.empty() ? "assemble-anchor-unitigs-k" :
+                                          reducing ? "assemble-reverse-reduction-k" : "assemble-k") + number(k);
+    double tip = opt.max_tip_len;
+    if (tip == -1 && k * 3 - 1 > opt.min_contig_len * 1.5) tip = std::max(1.0, opt.min_contig_len * 1.5 + 1 - k);
+    Args args{"assemble", "-s", input, "-o", prefix,
+              "--min_standalone", number(standalone_minimum(opt)), "--prune_level", number(opt.prune_level),
+              "--merge_len", number(opt.merge_len), "--merge_similar", number(opt.merge_similar),
+              "--cleaning_rounds", number(opt.cleaning_rounds),
+              "--disconnect_ratio", number(opt.disconnect_ratio), "--low_local_ratio", number(opt.low_local_ratio),
+              "--min_depth", number(opt.prune_depth), "--bubble_level", number(opt.bubble_level),
+              "--max_tip_len", number(tip)};
+    args.push_back(final_round ? "--is_final_round" : "--careful_bubble");
+    if (opt.no_local && in_final_phase && !opt.flanking_end_anchors && !opt.flanking_stitched_anchors)
+      args.push_back("--output_standalone");
+    if (!graph_report.empty()) {
+      args.insert(args.end(), {"--anchor_source", anchor_source,
+                               "--anchor_end_length", number(anchor_end_length),
+                               "--anchor_path_report", graph_report});
+    }
+    if (!threaded.empty()) args.insert(args.end(), {"--anchor_threaded_contigs", threaded});
+    if (anchor_stitched_only && !threaded.empty()) args.push_back("--anchor_stitched_only");
+    const std::string receipt = prefix + ".assembly-complete.json";
+    auto assembly_signatures = [&]() {
+      Json files = Json::array();
+      for (const auto &path : outputs) files.push_back(signature(path));
+      return Json{{"stage", phase() + stage}, {"arguments", args},
+                  {"graph", signature(input + ".sdbg_info")}, {"outputs", files}};
+    };
+    checkpoint(stage, outputs, [&]() {
       mkdirs(contig_dir());
+      remove_file(receipt);
       remove_file(prefix + ".addi.fa");
       remove_file(prefix + ".addi.fa.info");
-      int standalone = std::max(std::min(final_k * 3 - 1, int(opt.min_contig_len * 1.5)), opt.min_contig_len);
-      if (opt.max_tip_len >= 0) standalone = std::max(opt.max_tip_len + final_k - 1, opt.min_contig_len);
-      double tip = opt.max_tip_len;
-      if (tip == -1 && k * 3 - 1 > opt.min_contig_len * 1.5) tip = std::max(1.0, opt.min_contig_len * 1.5 + 1 - k);
-      Args args{"assemble", "-s", input, "-o", prefix, "-t", number(opt.num_cpu_threads),
-                "--min_standalone", number(standalone), "--prune_level", number(opt.prune_level),
-                "--merge_len", number(opt.merge_len), "--merge_similar", number(opt.merge_similar),
-                "--cleaning_rounds", number(opt.cleaning_rounds),
-                "--disconnect_ratio", number(opt.disconnect_ratio), "--low_local_ratio", number(opt.low_local_ratio),
-                "--min_depth", number(opt.prune_depth), "--bubble_level", number(opt.bubble_level),
-                "--max_tip_len", number(tip)};
-      args.push_back(final_round ? "--is_final_round" : "--careful_bubble");
-      if (opt.no_local && in_final_phase && !opt.flanking_end_anchors && !opt.flanking_stitched_anchors)
-        args.push_back("--output_standalone");
-      if (!graph_report.empty()) {
-        args.insert(args.end(), {"--anchor_source", anchor_source,
-                                 "--anchor_end_length", number(anchor_end_length),
-                                 "--anchor_path_report", graph_report});
-      }
-      if (!threaded.empty()) args.insert(args.end(), {"--anchor_threaded_contigs", threaded});
-      if (anchor_stitched_only && !threaded.empty()) args.push_back("--anchor_stitched_only");
-      core(args, "Assemble contigs from SdBG for k = " + number(k));
+      Args command = args;
+      command.insert(command.end(), {"-t", number(opt.num_cpu_threads)});
+      core(command, "Assemble contigs from SdBG for k = " + number(k));
+      atomic_json(receipt, assembly_signatures());
+    }, [&]() {
+      if (!exists(receipt)) return false;
+      try { return read_json(receipt) == assembly_signatures(); }
+      catch (const std::exception &) { return false; }
     });
   }
   void graph_sequences(int k, int from) {
@@ -1183,9 +1310,7 @@ class Driver {
   enum class AnchorStage { Reduction, FlankingSeed, FlankingIteration };
   void anchor_transition(int from, int to, const std::string &source, AnchorStage stage) {
     const bool reducing = stage == AnchorStage::Reduction;
-    const int max_extension_k = opt.extension_k_list.empty() ? 0 : opt.extension_k_list.back();
-    const size_t end_length = reducing ? std::max({100, opt.flanking_k_list.back(), opt.reduction_k_list.back(), max_extension_k}) :
-        kFlankingAnchorEndLength;
+    const size_t end_length = reducing ? reduction_anchor_length(opt) : kFlankingAnchorEndLength;
     const bool use_threaded = !reducing && opt.anchor_graph_thread;
     const bool best_hit = !reducing && !use_threaded;
     const std::string output = reducing ? reduction_path(to, "assembly_graph") : graph(to);
@@ -1314,8 +1439,8 @@ class Driver {
   ~Driver() {
     try { stop_producers(); if (!runtime_directory.empty()) remove_tree(runtime_directory); } catch (...) {}
   }
-  int execute() {
-    setup();
+  int execute(int argc, char **argv) {
+    setup(argc, argv);
     if (opt.continue_mode && exists(opt.out_dir + "/done") && exists(final_path())) {
       log("Assembly already completed: " + final_path()); return 0;
     }
@@ -1438,7 +1563,7 @@ int workflow_main(int argc, char **argv) {
       options.force_overwrite = true;
     }
     Driver driver(std::move(options), self);
-    return driver.execute();
+    return driver.execute(argc, argv);
   } catch (const std::exception &error) { std::cerr << "megahit: " << error.what() << '\n'; return 1; }
 }
 }  // namespace native
