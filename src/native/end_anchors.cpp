@@ -608,17 +608,25 @@ size_t write_flanking_cut_out(const std::string &source, const std::string &back
   return archived;
 }
 
-size_t combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,
-                                  const std::string &output) {
+FlankingPoolStats combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,
+                                             const std::string &output, size_t min_length) {
   FastaOutput combined(output);
-  size_t total = 0;
+  FlankingPoolStats stats;
+  const auto keep = [&](const std::string &seq) {
+    if (seq.size() < min_length) {
+      ++stats.too_short;
+      return false;
+    }
+    ++stats.retained;
+    return true;
+  };
   read_fasta(latest, [&](const std::string &header, const std::string &seq) {
-    combined.write(header, seq);
-    ++total;
+    if (keep(seq)) combined.write(header, seq);
   });
   for (size_t i = 0; i < earlier.size(); ++i) {
     const auto prefix = ">prior_" + std::to_string(i + 1) + "|";
     read_fasta(earlier[i], [&](const std::string &header, const std::string &seq) {
+      if (!keep(seq)) return;
       auto renamed = prefix + header.substr(1);
       // Earlier loops were spelled at different k values. Do not extend them
       // using the most recent assembly's k; carry their saved sequence as-is.
@@ -628,11 +636,10 @@ size_t combine_flanking_assemblies(const std::vector<std::string> &earlier, cons
         renamed[flag + 6] = '0' + (value & ~contig_flag::kLoop);
       }
       combined.write(renamed, seq);
-      ++total;
     });
   }
   combined.finish();
-  return total;
+  return stats;
 }
 
 AnchorRestoreStats restore_end_anchors(const std::string &source, const std::string &unitigs,

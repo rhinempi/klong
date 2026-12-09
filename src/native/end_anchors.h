@@ -12,8 +12,11 @@ void write_outward_consensus(const std::string &source, const std::string &outpu
                              size_t end_length);
 size_t write_flanking_cut_out(const std::string &source, const std::string &backbone,
                              const std::string &archive, size_t end_length);
-size_t combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,
-                                  const std::string &output);
+struct FlankingPoolStats {
+  size_t retained{0}, too_short{0};
+};
+FlankingPoolStats combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,
+                                             const std::string &output, size_t min_length);
 
 struct AnchorRestoreStats {
   size_t contigs{0}, joined{0}, extended{0}, bases_added{0};

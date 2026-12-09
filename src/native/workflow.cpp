@@ -71,7 +71,7 @@ struct Options {
   bool legacy_k_list = false;
   bool reduction_k_list_set = false, flanking_k_list_set = false;
   bool flanking_consensus_only = true;
-  bool debug_first_flanking_consensus = false;
+  bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
   bool flanking_stitched_anchors = false;
   bool reduction_end_anchors = false;
@@ -89,7 +89,7 @@ struct Options {
       auto_k, set_list_by_min_max_step, no_mercy, no_local, keep_tmp_files, kmin_1pass,
       debug_assembly, merge_pairs, verbose, hw_accel, k_list, reduction_k_list, extension_k_list,
       flanking_k_list, legacy_k_list, reduction_k_list_set, flanking_k_list_set,
-      flanking_consensus_only, debug_first_flanking_consensus, flanking_end_anchors, flanking_stitched_anchors,
+      flanking_consensus_only, no_debug_first_flanking_consensus, flanking_end_anchors, flanking_stitched_anchors,
       reduction_end_anchors, anchor_graph_report,
       anchor_graph_thread, anchor_max_mismatches, anchor_min_identity, pe1, pe2, pe12, se)
 };
@@ -115,8 +115,7 @@ Assembly:
   --flanking-k-list LIST       [81,101,121,141]; above k100 use local assembly and iterative edges
   --flanking-consensus-only    Skip iterative edges in extension and flanking through k100 [default]
   --flanking-read-edges        Also include iterative edges in extension and flanking through k100
-  --debug-first-flanking-consensus  Use Minimap2 consensus in the first flanking graph [off]
-  --no-debug-first-flanking-consensus  Disable first-round consensus, including on resume
+  --no-debug-first-flanking-consensus  Skip first-round Minimap2 consensus (enabled by default)
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
   --flanking-stitched-anchors  Opt into the older stitched-anchor workflow
   --anchor-graph-report        Report exact paths in the cleaned SdBG without changing restoration
@@ -249,8 +248,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "--no-local") opt.no_local = true;
     else if (key == "--flanking-consensus-only") opt.flanking_consensus_only = true;
     else if (key == "--flanking-read-edges") opt.flanking_consensus_only = false;
-    else if (key == "--debug-first-flanking-consensus") opt.debug_first_flanking_consensus = true;
-    else if (key == "--no-debug-first-flanking-consensus") opt.debug_first_flanking_consensus = false;
+    else if (key == "--no-debug-first-flanking-consensus") opt.no_debug_first_flanking_consensus = true;
     else if (key == "--flanking-end-anchors") opt.flanking_end_anchors = true;
     else if (key == "--flanking-stitched-anchors") opt.flanking_stitched_anchors = true;
     else if (key == "--reduction-end-anchors") opt.reduction_end_anchors = true;
@@ -319,15 +317,13 @@ class Driver {
   bool first_flanking_round(Phase target_phase, int k) const {
     return target_phase == Phase::Flanking && k == opt.flanking_k_list.front();
   }
-  bool debug_seed_consensus(Phase target_phase, int k) const {
-    return !opt.no_local && opt.debug_first_flanking_consensus && first_flanking_round(target_phase, k);
-  }
   bool use_consensus(Phase target_phase, int k) const {
-    return debug_seed_consensus(target_phase, k) ||
-           (!opt.no_local && !first_flanking_round(target_phase, k) && !local_assembly_round(target_phase, k));
+    if (opt.no_local) return false;
+    if (first_flanking_round(target_phase, k)) return !opt.no_debug_first_flanking_consensus;
+    return !local_assembly_round(target_phase, k);
   }
   bool use_local_assembly(Phase target_phase, int k) const {
-    return !opt.no_local && local_assembly_round(target_phase, k) && !debug_seed_consensus(target_phase, k);
+    return !opt.no_local && local_assembly_round(target_phase, k) && !use_consensus(target_phase, k);
   }
   bool use_local_input(Phase target_phase, int k) const {
     return use_consensus(target_phase, k) || use_local_assembly(target_phase, k);
@@ -342,7 +338,7 @@ class Driver {
     return false;
   }
   std::string graph_checkpoint(std::string name, Phase target_phase, int k) const {
-    if (debug_seed_consensus(target_phase, k)) name += "-with-debug-consensus";
+    if (first_flanking_round(target_phase, k) && use_consensus(target_phase, k)) name += "-with-first-round-consensus";
     else if (local_assembly_round(target_phase, k)) name += "-local-assembly-and-iterative";
     else if (first_flanking_round(target_phase, k)) name += "-without-consensus";
     return name;
@@ -380,6 +376,10 @@ class Driver {
   std::string lib() const { return opt.temp_dir + "/reads.lib"; }
   std::string ends(int k) const {
     return opt.out_dir + "/tmp/" + phase() + "k" + number(k) + "/k" + number(k) + ".contig_ends.fa";
+  }
+  std::string seed_ends(int k) const {
+    // The following round can use ends(k) for a different assembly.
+    return parent(ends(k)) + "/seed/k" + number(k) + ".contig_ends.fa";
   }
   std::string checkpoints() const { return opt.out_dir + "/checkpoints.native.json"; }
   std::string final_path() const {
@@ -581,9 +581,9 @@ class Driver {
       return Rebuild::Assembly;
     if (changed({"extension_k_list"}) || (extension && changed({"flanking_consensus_only", "no_local"})))
       return Rebuild::Extension;
-    if (flanking_schedule || anchor_options || changed({"flanking_end_anchors", "flanking_stitched_anchors",
-        "flanking_consensus_only", "no_local", "no_mercy"}) ||
-        ((extension || reduction) && !opt.no_local && changed({"debug_first_flanking_consensus"})))
+    if (flanking_schedule || anchor_options ||
+        changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local", "no_mercy"}) ||
+        ((extension || reduction) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
       return extension || reduction ? Rebuild::Flanking : Rebuild::Assembly;
     return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
   }
@@ -623,6 +623,8 @@ class Driver {
         previous.legacy_k_list = true;
       // Checkpoints predating this option ran with iterative read edges.
       if (!saved_run.contains("flanking_consensus_only")) previous.flanking_consensus_only = false;
+      if (!saved_run.contains("no_debug_first_flanking_consensus"))
+        previous.no_debug_first_flanking_consensus = !saved_run.value("debug_first_flanking_consensus", false);
       if (!saved_run.contains("flanking_stitched_anchors") && previous.flanking_end_anchors) {
         previous.flanking_end_anchors = false;
         previous.flanking_stitched_anchors = true;
@@ -1184,7 +1186,7 @@ class Driver {
     int k = opt.flanking_k_list.front(); std::string output = graph(k);
     const bool with_iterative_edges = use_iterative_edges(Phase::Flanking, source_k, k, true);
     if (use_local_input(Phase::Flanking, k))
-      prepare_local(Phase::Flanking, source_k, k, source + ".contigs.fa", ends(k), source + ".local.fa", "seed-");
+      prepare_local(Phase::Flanking, source_k, k, source + ".contigs.fa", seed_ends(k), source + ".local.fa", "seed-");
     if (with_iterative_edges) iterate(source_k, k, source + ".contigs.fa", source + ".bubble_seq.fa");
     checkpoint(graph_checkpoint("seed-from-k" + number(source_k), Phase::Flanking, k), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(k, output, source_k);
@@ -1225,10 +1227,14 @@ class Driver {
     if (stage == CutOutStage::Pool) {
       const auto combined = contig(to) + ".last-assembly";
       backbone = combined + ".contigs.fa";
-      checkpoint("cut-out-combine-" + transition, {backbone, backbone + ".info"}, [&]() {
-        auto total = combine_flanking_assemblies(earlier_assemblies, original, backbone);
-        log("Pool " + number(total) + " full contigs from " + number(earlier_assemblies.size() + 1) +
+      const size_t min_length = seeding && assembly_phase == Phase::Flanking ? to : 0;
+      const auto pool_stage = min_length ? "cut-out-combine-min-length-" : "cut-out-combine-";
+      checkpoint(pool_stage + transition, {backbone, backbone + ".info"}, [&]() {
+        const auto stats = combine_flanking_assemblies(earlier_assemblies, original, backbone, min_length);
+        log("Pool " + number(stats.retained) + " full contigs from " + number(earlier_assemblies.size() + 1) +
             " assemblies for flanking k = " + number(to));
+        if (min_length)
+          log("Exclude " + number(stats.too_short) + " pooled contigs shorter than " + number(min_length) + " bp");
       });
       if (with_local) {
         local_input = combined + ".local.fa";
@@ -1245,7 +1251,7 @@ class Driver {
         local_input = source + ".local.fa";
         const auto k = "k" + number(from);
         const auto reference = seeding && assembly_phase == Phase::Extension ?
-            opt.out_dir + "/tmp/" + k + "/" + k + ".contig_ends.fa" : ends(seeding ? to : from);
+            opt.out_dir + "/tmp/" + k + "/" + k + ".contig_ends.fa" : seeding ? seed_ends(to) : ends(from);
         prepare_local(assembly_phase, from, to, original, reference, local_input, "cut-out-backbone-");
       }
       backbone = source + ".end-contigs.fa";
@@ -1323,7 +1329,7 @@ class Driver {
     const bool with_local_assembly = !reducing && use_local_assembly(Phase::Flanking, to);
     const bool with_iterative_edges = !reducing && use_iterative_edges(Phase::Flanking, from, to, seeding);
     if (with_consensus || with_local_assembly)
-      prepare_local(Phase::Flanking, from, to, original, ends(seeding ? to : from), source + ".local.fa",
+      prepare_local(Phase::Flanking, from, to, original, seeding ? seed_ends(to) : ends(from), source + ".local.fa",
                     seeding ? "anchor-seed-" : "");
     Args inputs{anchors, anchors + ".info"};
     if (with_iterative_edges) inputs.push_back(no_bubbles);
@@ -1427,7 +1433,8 @@ class Driver {
       if (k_directory) {
         for (const auto &child : entries(entry)) {
           bool retain = ends_with(child, ".contig_ends.fa") || ends_with(child, ".contig_ends.extended.fa") ||
-              ends_with(child, ".contig_ends.extended.fa.info") || (opt.merge_pairs && child == "flank_mapping");
+              ends_with(child, ".contig_ends.extended.fa.info") ||
+              (opt.merge_pairs && (child == "flank_mapping" || child == "seed"));
           if (!retain) remove_tree(entry + "/" + child);
         }
         if (entries(entry).empty()) remove_tree(entry);
@@ -1450,12 +1457,9 @@ class Driver {
     if (!opt.extension_k_list.empty()) log("Extension k list: " + Json(opt.extension_k_list).dump());
     log("Flanking k list: " + Json(opt.flanking_k_list).dump());
     const int first_flanking_k = opt.flanking_k_list.front();
-    if (opt.debug_first_flanking_consensus && opt.no_local)
-      log("Ignore --debug-first-flanking-consensus because --no-local is set");
-    else if (opt.debug_first_flanking_consensus && opt.reduction_k_list.empty() && opt.extension_k_list.empty())
-      log("Skip debug consensus for first flanking k = " + number(first_flanking_k) + ": no preceding contigs");
-    else if (debug_seed_consensus(Phase::Flanking, first_flanking_k))
-      log("Enable debug consensus for first flanking k = " + number(first_flanking_k));
+    if (use_consensus(Phase::Flanking, first_flanking_k) &&
+        (!opt.reduction_k_list.empty() || !opt.extension_k_list.empty()))
+      log("Enable Minimap2 consensus for first flanking k = " + number(first_flanking_k));
     else if (!local_assembly_round(Phase::Flanking, first_flanking_k))
       log("Skip alignment and consensus for flanking k = " + number(first_flanking_k));
     if (opt.flanking_consensus_only)

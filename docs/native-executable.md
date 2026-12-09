@@ -102,32 +102,19 @@ Each list must be strictly increasing, with odd values in [15,255]. Adjacent
 reduction steps may be at most 28; flanking steps may be at most 40. Explicit
 reduction lists are not restricted to k<=60. The lists are supplied in ascending
 order; the reduction phase assembles them in descending order. The resulting
-smallest-k assembly seeds the next phase. At k100 and below, the first flanking
-round skips read mapping and consensus, so the default k81 graph uses only the
-pooled reduction and extension contigs. Extension and subsequent flanking
-rounds through k100 use Minimap2 consensus. Flanking targets above k100 use
-local de Bruijn graph assembly and iterative read edges instead.
+smallest-k assembly seeds the next phase. By default, the first flanking round
+uses Minimap2 consensus with the preceding contigs. In the default schedule,
+k81 uses consensus from the pooled reduction and extension contigs. Extension
+and subsequent flanking rounds through k100 still use Minimap2 consensus;
+subsequent rounds above k100 use local de Bruijn graph assembly and iterative
+read edges instead.
 Final contigs are filtered and merged in C++ without shell pipelines.
 
-Use `--debug-first-flanking-consensus` to map FLASH reads to the contigs that
-seed the first flanking graph and include the resulting consensus `.local.fa`.
-For the default schedule, it maps to the pooled reduction and extension
-contigs and writes `k81.last-assembly.local.fa`. If the first target is above
-k100, consensus replaces local assembly at that target but keeps iterative
-edges where the k step supports them. Later rounds are unchanged. The flag is
-off by default and has no effect with `--no-local` or without a preceding
-assembly. You can enable it for an existing run, even one that already finished:
-
-```sh
-megahit --continue --debug-first-flanking-consensus -o OUT_DIR
-```
-
-This changes the saved setting and rebuilds the first flanking graph and later
-rounds in `OUT_DIR`. Reduction and extension checkpoints are reused when their
-files still exist. If the run cleaned up its scratch files, MEGAHIT rebuilds the
-missing stages. Subsequent continuations keep the new setting unless explicitly
-overridden. Use `--continue --no-debug-first-flanking-consensus -o OUT_DIR`
-to turn it back off. Omitting both flags preserves the saved value.
+Pass `--no-debug-first-flanking-consensus` to skip Minimap2 consensus only at the
+first flanking k. With this flag, a first k above 100 uses local assembly
+instead. Use `--no-local` to disable both methods. `--continue` retains the saved
+first-round setting unless you explicitly pass the off flag; in that case it
+rebuilds affected flanking graphs and reuses earlier checkpoints when possible.
 
 For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and presets retain their
 shared-list behavior: reduction uses entries <=60 and flanking uses the full list.
@@ -169,7 +156,9 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
 
 The extension rounds use separate 290 nt ends for long contigs and whole
 contigs of 580 nt or less. The first flanking k pools the full reduction
-seed and all extension assemblies. Each subsequent flanking k uses the
+seed and all extension assemblies. Contigs shorter than that first flanking k
+are omitted from the pool before mapping or graph construction; the source
+assemblies are unchanged. Each subsequent flanking k uses the
 preceding flanking assembly in full. Each transition that uses consensus or
 local assembly runs it on its full source assembly. The k lists can overlap
 or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and
@@ -316,13 +305,14 @@ Use `--flanking-read-edges` to include iterative edges in those rounds. Consensu
 uses the merged and unmerged FLASH exports. Without those exports, or with
 `--no-local`, consensus contributes no sequences.
 
-For flanking k greater than 100, both settings use the legacy `local` assembler
-and iterative read edges. `local` uses the binary read library and the preceding
+For flanking k greater than 100, both settings use iterative read edges and the
+legacy `local` assembler, except the first round uses consensus by default
+instead of `local`. `local` uses the binary read library and the preceding
 full contigs to write `.local.fa` and `.info`. The graph combines those sequences,
 the iterative `(k+1)`-mer edges, and its retained contigs. `--no-local` disables
 local assembly but leaves iterative edges enabled. For a first flanking seed,
 iterative edges require a preceding assembly and an increasing k step of at most
-40. A resumed run rebuilds older high-k graphs that used consensus instead.
+40.
 
 Contigs shorter than 580 bp are retained whole and may extend on both sides.
 Contigs of 580 bp or longer produce separate 290 bp `|start` and `|end` references,
