@@ -64,6 +64,7 @@ void PrintHelp()
 		"\t-k kmer_length genome_size alpha: (see README for information on setting alpha)\n"
 		"\t\t\t\t\tor\n"
 		"\t-K kmer_length genom_size: in this case, the genome size should be relative accurate.\n"
+		"\t-autoGenome kmer_length coverage: size filters from total read bases / coverage.\n"
 		"Other parameters:\n"
 		"\t-od output_file_directory: (default: ./)\n"
 		"\t-t num_of_threads: number of threads to use (default: 1)\n"
@@ -144,27 +145,31 @@ char GetGoodQuality( Reads &reads )
 	return (char)i ;
 }
 
-char GetBadQuality( Reads &reads )
+char GetBadQuality( Reads &reads, uint64_t *totalBases = NULL, bool useQuality = true )
 {
 	int i ;
 	int qualHisto[300], firstQualHisto[300] ;
-	int totalCnt, cnt ;
+	int totalCnt = 0, cnt ;
 	int t1, t2 ;
-	//Reads reads( readFile ) ;
-	if ( !reads.HasQuality() )
+	useQuality = useQuality && reads.HasQuality() ;
+	if ( !useQuality && totalBases == NULL )
 		return 0 ;
 
 	memset( qualHisto, 0, sizeof( qualHisto ) ) ;
 	memset( firstQualHisto, 0, sizeof( firstQualHisto )) ;
-	for ( i = 0 ; i < 1000000 ; ++i )
+	while ( ( totalBases != NULL || totalCnt < 1000000 ) && reads.Next() )
 	{
-		if ( !reads.Next() )
-			break ;
-		++qualHisto[ (int)reads.qual[ strlen( reads.seq ) - 1 ] ] ;
-		++firstQualHisto[ (int)reads.qual[0] ] ;
+		const size_t length = strlen( reads.seq ) ;
+		if ( totalBases != NULL ) *totalBases += length ;
+		if ( useQuality && totalCnt < 1000000 && reads.HasQuality() && length )
+		{
+			++qualHisto[ (unsigned char)reads.qual[length - 1] ] ;
+			++firstQualHisto[ (unsigned char)reads.qual[0] ] ;
+			++totalCnt ;
+		}
 	}
+	if ( totalCnt == 0 ) return 0 ;
 
-	totalCnt = i ;
 	cnt = 0 ;
 	for ( i = 0 ; i < 300 ; ++i )
 	{
@@ -264,6 +269,7 @@ int main( int argc, char *argv[] )
 {
 	int kmerLength ;
 	double alpha = -1 ;
+	double sizingCoverage = 0 ;
 	//char *readId/**, read, *qual*/ ;
 	char buffer[1023] ;
 	double untrustF[100][100] ;
@@ -373,6 +379,23 @@ int main( int argc, char *argv[] )
 			inferAlpha = true ;
 			i += 2 ;
 		}
+		else if ( !strcmp( "-autoGenome", argv[i] ) )
+		{
+			char *end ;
+			if ( i + 2 >= argc )
+			{
+				fprintf( stderr, "-autoGenome requires k-mer length and coverage\n" ) ;
+				exit( EXIT_FAILURE ) ;
+			}
+			kmerLength = atoi( argv[i + 1] ) ;
+			sizingCoverage = strtod( argv[i + 2], &end ) ;
+			if ( *end || !isfinite( sizingCoverage ) || sizingCoverage < 7 )
+			{
+				fprintf( stderr, "-autoGenome coverage must be at least 7\n" ) ;
+				exit( EXIT_FAILURE ) ;
+			}
+			i += 2 ;
+		}
 		else if ( !strcmp( "-od", argv[i] ) )
 		{
 			int j ;
@@ -455,7 +478,7 @@ int main( int argc, char *argv[] )
 	}
 	if ( kmerLength == -1 )
 	{
-		fprintf( stderr, "Require -k or -K parameter!\n" ) ;
+		fprintf( stderr, "Require -k, -K or -autoGenome parameter!\n" ) ;
 		exit( EXIT_FAILURE ) ;
 	}
 	if ( kmerLength > MAX_KMER_LENGTH )
@@ -467,6 +490,11 @@ int main( int argc, char *argv[] )
 	if ( alpha != -1 && inferAlpha == true )
 	{
 		fprintf( stderr, "Can not use both -k and -K.\n" ) ;
+		exit( EXIT_FAILURE ) ;
+	}
+	if ( sizingCoverage && (kmerLength < 1 || alpha != -1 || inferAlpha || loadTrustedKmers != NULL) )
+	{
+		fprintf( stderr, "-autoGenome requires a positive k and cannot be combined with -k, -K or -loadTrustedKmers\n" ) ;
 		exit( EXIT_FAILURE ) ;
 	}
 
@@ -488,6 +516,24 @@ int main( int argc, char *argv[] )
 		sprintf( buffer, "Average coverage is %.3lf and alpha is %.3lf", 7.0 / alpha, alpha ) ;
 		PrintLog( buffer ) ;
 		
+		reads.Rewind() ;
+	}
+
+	if ( sizingCoverage )
+	{
+		uint64_t totalBases = 0 ;
+		// Count all bases in the same pass that samples read qualities.
+		badQuality = GetBadQuality( reads, &totalBases, !ignoreQuality ) ;
+		if ( totalBases == 0 )
+		{
+			fprintf( stderr, "Lighter: cannot size filters for an empty read library\n" ) ;
+			exit( EXIT_FAILURE ) ;
+		}
+		genomeSize = (uint64_t)ceil( (long double)totalBases / sizingCoverage ) ;
+		alpha = 7.0 / sizingCoverage ;
+		snprintf( buffer, sizeof( buffer ), "Automatic genome size: %" PRIu64 " bp from %" PRIu64
+			" read bases at %.6gx (alpha %.6g)", genomeSize, totalBases, sizingCoverage, alpha ) ;
+		PrintLog( buffer ) ;
 		reads.Rewind() ;
 	}
 
@@ -513,7 +559,7 @@ int main( int argc, char *argv[] )
 	
 	//goodQuality = GetGoodQuality( reads ) ;
 	//reads.Rewind() ;
-	if ( ignoreQuality == false )
+	if ( !sizingCoverage && !ignoreQuality )
 		badQuality = GetBadQuality( reads ) ;
 	if ( badQuality != '\0' )
 	{

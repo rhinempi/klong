@@ -85,6 +85,7 @@ struct Options {
   int lighter_k = 17;
   uint64_t lighter_genome_bases = 5000000;
   double lighter_coverage = 25;
+  bool lighter_auto_genome = true;
   bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
   bool flanking_stitched_anchors = false;
@@ -108,6 +109,12 @@ struct Options {
       reduction_end_anchors, anchor_graph_report,
       anchor_graph_thread, anchor_max_mismatches, anchor_min_identity, pe1, pe2, pe12, se)
 };
+Json saved_options(const Options &options) {
+  Json saved = options;
+  saved["lighter_coverage"] = options.lighter_coverage;
+  saved["lighter_auto_genome"] = options.lighter_auto_genome;
+  return saved;
+}
 const char *help = R"(MEGAHIT native C++ workflow (no Python runtime required)
 Usage: megahit [options] {-1 mates1 -2 mates2 | --12 interleaved | -r reads}
 
@@ -116,7 +123,7 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   --12 FILES                   Interleaved paired-end libraries
   -r, --read FILES             Single-end libraries
   --lighter / --no-lighter     Correct FASTQ before FLASH or library creation [on]
-  -K KMER GENOME_SIZE          Lighter k-mer length and estimated genome size in bases [17 5000000]
+  -K KMER GENOME_SIZE|auto     Lighter k and genome size in bases, or size from library bases [17 auto]
   --lighter-coverage X         Fixed coverage [25]; use 0 for automatic estimation
   --merge-pairs                Merge paired FASTQ before binary-library creation [on]
   --no-merge-pairs             Use original mates without FLASH (also for paired FASTA)
@@ -266,7 +273,9 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "-K") {
       opt.lighter_k = integer(value());
       if (opt.lighter_k < 1 || opt.lighter_k > 32) throw Error("-K k-mer length must be in [1,32]");
-      opt.lighter_genome_bases = lighter_genome_size(value());
+      const auto genome = value();
+      opt.lighter_auto_genome = genome == "auto";
+      opt.lighter_genome_bases = opt.lighter_auto_genome ? 5000000 : lighter_genome_size(genome);
     } else if (key == "--lighter-coverage") {
       opt.lighter_coverage = real(value());
       if (opt.lighter_coverage != 0 && opt.lighter_coverage < 7)
@@ -593,7 +602,8 @@ class Driver {
       for (const auto *key : keys) if (std::find(changes.begin(), changes.end(), key) != changes.end()) return true;
       return false;
     };
-    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases", "lighter_coverage"})))
+    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases", "lighter_coverage",
+                                                        "lighter_auto_genome"})))
       return Rebuild::Reads;
     if (changed({"merge_pairs", "flash_min_overlap", "flash_max_overlap", "flash_max_mismatch_density",
                  "flash_phred_offset"})) return Rebuild::Merge;
@@ -654,6 +664,7 @@ class Driver {
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
       previous = saved_run.get<Options>();
       previous.lighter_coverage = saved_run.value("lighter_coverage", 0.0);
+      previous.lighter_auto_genome = saved_run.value("lighter_auto_genome", false);
       previous.out_dir = opt.out_dir;
       if (!saved_run.contains("reduction_k_list") && !saved_run.contains("flanking_k_list"))
         previous.legacy_k_list = true;
@@ -701,12 +712,10 @@ class Driver {
     Json fingerprint = inputs_signature();
     if (opt.continue_mode && saved_run.value("input_signatures", Json()) != fingerprint)
       throw Error("Input files changed since the native run; use a fresh output directory");
-    Json saved = opt;
-    saved["lighter_coverage"] = opt.lighter_coverage;
+    Json saved = saved_options(opt);
     Args changes;
     if (opt.continue_mode) {
-      Json before = previous;
-      before["lighter_coverage"] = previous.lighter_coverage;
+      const Json before = saved_options(previous);
       for (auto it = saved.begin(); it != saved.end(); ++it)
         if (before.at(it.key()) != it.value()) changes.push_back(it.key());
     }
@@ -745,7 +754,10 @@ class Driver {
     gzclose(file);
     return first == '@';
   }
+  bool auto_size_lighter() const { return opt.lighter_coverage && opt.lighter_auto_genome; }
   std::string lighter_checkpoint() const {
+    if (auto_size_lighter())
+      return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-sized-" + Json(opt.lighter_coverage).dump();
     if (opt.lighter_coverage)
       return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-fixed-" +
           Json(opt.lighter_coverage).dump() + "-g" + number(opt.lighter_genome_bases);
@@ -783,7 +795,9 @@ class Driver {
       const int budget = std::max(2, opt.num_cpu_threads);
       const size_t parallelism = std::min(jobs.size(), static_cast<size_t>(budget / 2));
       log("Lighter: " + number(jobs.size()) + " FASTQ libraries, " + number(parallelism) + " concurrent jobs");
-      if (opt.lighter_coverage)
+      if (auto_size_lighter())
+        log("Lighter: size each library's filters from its read bases at " + number(opt.lighter_coverage) + "x");
+      else if (opt.lighter_coverage)
         log("Lighter: fixed coverage " + number(opt.lighter_coverage) + "x; skip coverage scan");
       try {
         run_parallel(executable, jobs.size(), parallelism, [&](size_t i, size_t slot) {
@@ -792,9 +806,14 @@ class Driver {
           // Upstream uses fixed buffers for output paths.
           if (workdir.size() > 880) throw Error("Temporary path is too long for Lighter: " + workdir);
           mkdirs(workdir);
-          Args args{"--core", "lighter", opt.lighter_coverage ? "-k" : "-K",
-                    number(opt.lighter_k), number(opt.lighter_genome_bases)};
-          if (opt.lighter_coverage) args.push_back(Json(7.0 / opt.lighter_coverage).dump());
+          Args args{"--core", "lighter"};
+          if (auto_size_lighter()) {
+            args.insert(args.end(), {"-autoGenome", number(opt.lighter_k), Json(opt.lighter_coverage).dump()});
+          } else {
+            args.insert(args.end(), {opt.lighter_coverage ? "-k" : "-K",
+                                    number(opt.lighter_k), number(opt.lighter_genome_bases)});
+            if (opt.lighter_coverage) args.push_back(Json(7.0 / opt.lighter_coverage).dump());
+          }
           args.insert(args.end(), {"-t", number(threads), "-od", workdir});
           for (size_t j = 0; j < jobs[i].inputs.size(); ++j) {
             const auto &source = *jobs[i].inputs[j];
