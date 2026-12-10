@@ -262,7 +262,7 @@ class NativeWorkflowTest(unittest.TestCase):
                                extra=['-t', 4])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['lighter'])
-        self.assertEqual(options['lighter_coverage'], 25)
+        self.assertEqual(options['lighter_alpha'], 0.007)
         self.assertTrue(options['lighter_auto_genome'])
         corrected = output / 'tmp/lighter'
         paths = [[corrected / 'library.0.read.0.cor.fq.gz', corrected / 'library.0.read.1.cor.fq'],
@@ -284,13 +284,13 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(len(merges), 2)
         self.assertLess(commands.index(correction[-1]), commands.index(merges[0]))
         for args in correction:
-            self.assertEqual(args[args.index('-autoGenome') + 1:args.index('-autoGenome') + 3], ['17', '25.0'])
+            self.assertEqual(args[args.index('-k') + 1:args.index('-k') + 4], ['17', 'auto', '0.007'])
             self.assertGreaterEqual(int(args[args.index('-t') + 1]), 2)
         bases = [sum(len(seq) for _, seq in records) for records in (self.left + self.right, pair_order)]
         for i, count in enumerate(bases):
             correction_log = (corrected / f'library.{i}.lighter.log').read_text()
             self.assertNotIn('Scanning the input files to infer alpha', correction_log)
-            self.assertIn(f'Automatic genome size: {(count + 24) // 25} bp from {count} read bases at 25x',
+            self.assertIn(f'Automatic genome size: {(count + 999) // 1000} bp from {count} read bases at 1000x',
                           correction_log)
             self.assertIn('Finish storing trusted kmers', correction_log)
         self.assertEqual([args.count('-r') for args in correction], [2, 1])
@@ -299,12 +299,13 @@ class NativeWorkflowTest(unittest.TestCase):
         for args, inputs in zip(merges, paths):
             self.assertEqual(args[-len(inputs):], list(map(str, inputs)))
         self.assertTrue(fasta(output / 'final.contigs.fa'))
-        self.invoke(['--continue', '-o', output, '-K', 19, 750000])
+        self.invoke(['--continue', '-o', output, '-k', 19, 750000, 0.28])
         updated_log = log_path.read_text()
         resumed = updated_log[len(log):]
         self.assertIn('"-k","19","750000","0.28"', resumed)
-        self.assertNotIn('"-autoGenome"', resumed)
-        self.invoke(['--continue', '-o', output, '--lighter-coverage', 0])
+        for i in range(2):
+            self.assertNotIn('Automatic genome size:', (corrected / f'library.{i}.lighter.log').read_text())
+        self.invoke(['--continue', '-o', output, '-K', 19, 750000])
         auto_log = log_path.read_text()
         resumed = auto_log[len(updated_log):]
         self.assertIn('"-K","19","750000"', resumed)
@@ -315,7 +316,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('Merge paired-end library', resumed)
         options = json.loads((output / 'options.json').read_text())
         self.assertEqual((options['lighter_k'], options['lighter_genome_bases']), (19, 750000))
-        self.assertEqual(options['lighter_coverage'], 0)
+        self.assertEqual(options['lighter_alpha'], 0)
         self.assertFalse(options['lighter_auto_genome'])
         self.invoke(['--continue', '-o', output, '--no-lighter'])
         resumed = log_path.read_text()[len(auto_log):]

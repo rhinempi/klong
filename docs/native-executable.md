@@ -48,20 +48,19 @@ FIFOs when constructing the binary read library. FASTA formatting is native.
 
 ## Read Preprocessing
 
-Bundled Lighter corrects FASTQ reads before FLASH. The defaults are
-`-K 17 auto --lighter-coverage 25`. Each correction job sizes its Bloom
-filters using a genome-size estimate of `ceil(total read bases / 25)`,
-counting both mates of a paired library. The estimate sizes the filters; it
-does not assume that each organism in a metagenome actually has 25x coverage.
-Lighter uses a sampling rate of `7 / 25 = 0.28`. It counts read bases during
-the quality scan and still runs the k-mer sampling and trusted-k-mer passes.
+Bundled Lighter corrects FASTQ reads before FLASH. The default is
+`-k 17 auto 0.007`. With `-k KMER auto ALPHA`, each correction job sizes
+its Bloom filters from `ceil(total read bases / (7 / ALPHA))`, counting
+both mates of a paired library. The default alpha corresponds to 1000x
+for this calculation; it is not a coverage measurement for organisms in
+a metagenome. Lighter counts bases during the quality scan and still
+runs the k-mer sampling and trusted-k-mer passes.
 
-Pass `-K KMER GENOME_SIZE` with a numeric genome size to override the
-library-based sizing, or `-K KMER auto` to select it explicitly. Set
-`--lighter-coverage 0` to estimate the sampling rate from a numeric genome
-size (5 Mb when none is supplied). On `--continue`, omitted options preserve
-the saved values; overrides rerun Lighter and downstream stages when
-correction is enabled.
+Use `-k KMER GENOME_SIZE ALPHA` to set the filter size and sampling rate
+independently, or `-K KMER GENOME_SIZE` to set a numeric size and have
+Lighter infer alpha from the read data. On `--continue`, omitted options
+preserve the saved values; overrides rerun Lighter and downstream stages
+when correction is enabled.
 Separate mates are corrected together; an interleaved file or single-end file
 is one job. Lighter does not trim or discard reads. As with FLASH, the driver
 divides the worker budget between concurrent jobs and queues the rest. Each

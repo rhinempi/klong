@@ -43,7 +43,7 @@ int integer(const std::string &value) {
   return static_cast<int>(result);
 }
 uint64_t lighter_genome_size(const std::string &value) {
-  const char *error = "-K genome size must be a positive integer in bases";
+  const char *error = "Lighter genome size must be a positive integer in bases";
   if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) throw Error(error);
   uint64_t result;
   try { result = std::stoull(value); } catch (...) { throw Error(error); }
@@ -84,7 +84,7 @@ struct Options {
   bool lighter = true;
   int lighter_k = 17;
   uint64_t lighter_genome_bases = 5000000;
-  double lighter_coverage = 25;
+  double lighter_alpha = 0.007;
   bool lighter_auto_genome = true;
   bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
@@ -111,7 +111,7 @@ struct Options {
 };
 Json saved_options(const Options &options) {
   Json saved = options;
-  saved["lighter_coverage"] = options.lighter_coverage;
+  saved["lighter_alpha"] = options.lighter_alpha;
   saved["lighter_auto_genome"] = options.lighter_auto_genome;
   return saved;
 }
@@ -122,16 +122,24 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   -1 FILES  -2 FILES            Paired-end libraries
   --12 FILES                   Interleaved paired-end libraries
   -r, --read FILES             Single-end libraries
+
+Lighter:
   --lighter / --no-lighter     Correct FASTQ before FLASH or library creation [on]
-  -K KMER GENOME_SIZE|auto     Lighter k and genome size in bases, or size from library bases [17 auto]
-  --lighter-coverage X         Fixed coverage [25]; use 0 for automatic estimation
+  -k KMER GENOME_SIZE|auto ALPHA  Set Lighter sampling rate [17 auto 0.007]
+  -K KMER GENOME_SIZE          Let Lighter infer the sampling rate from genome size
+
+FLASH:
   --merge-pairs                Merge paired FASTQ before binary-library creation [on]
-  --no-merge-pairs             Use original mates without FLASH (also for paired FASTA)
+  --no-merge-pairs             Skip FLASH and keep separate mates (also for paired FASTA)
   --flash-min-workers N        Minimum FLASH workers per library, capped by -t [2]
   --flash-min-overlap N        Minimum overlap [10]
   --flash-max-overlap N        Overlap scoring length [65]
   --flash-max-mismatch-density X  Mismatch density [0.25]
   --flash-phred-offset N       Quality offset, 33 or 64 [33]
+
+Minimap2 consensus:
+  --no-debug-first-flanking-consensus  Skip first-round Minimap2 consensus (enabled by default)
+  --no-local                   Disable Minimap2 consensus and read-based local assembly
 
 Assembly:
   --reduction-k-list LIST      [61]
@@ -140,7 +148,6 @@ Assembly:
   --flanking-k-list LIST       [81,101,121,141]; above k100 use local assembly and iterative edges
   --flanking-consensus-only    Skip iterative edges in extension and flanking through k100 [default]
   --flanking-read-edges        Also include iterative edges in extension and flanking through k100
-  --no-debug-first-flanking-consensus  Skip first-round Minimap2 consensus (enabled by default)
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
   --flanking-stitched-anchors  Opt into the older stitched-anchor workflow
   --anchor-graph-report        Report exact paths in the cleaned SdBG without changing restoration
@@ -157,7 +164,7 @@ Assembly:
   --min-contig-len N           Final minimum contig length [200]
   --mercy                      Add mercy k-mers at the first flanking k [off]
   --no-mercy                   Disable mercy k-mers
-  --no-local --kmin-1pass --no-hw-accel
+  --kmin-1pass --no-hw-accel
   --bubble-level N             Bubble cleaning intensity [2]
   --merge-level LENGTH,SIM     Complex bubble merging [20,0.95]
   --prune-level N --prune-depth X  [2,2]
@@ -178,8 +185,8 @@ Resources and output:
 Reduction/merge follows its own list, then consensus flanking restarts at the
 first flanking k and follows its own list. Phase-specific options override the
 shared list for that phase. Reduction steps must be <=28, flanking steps <=40.
-The final executable contains
-the assembly core, FLASH, Minimap2, and optional pigz; gzip fallback uses zlib.
+The final executable contains the assembly core, Lighter, FLASH, Minimap2,
+and optional pigz; gzip fallback uses zlib.
 Native checkpoints are separate from legacy Python checkpoints. Use a fresh
 output directory when switching from the legacy driver.
 )";
@@ -270,16 +277,16 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "--no-merge-pairs") opt.merge_pairs = false;
     else if (key == "--lighter") opt.lighter = true;
     else if (key == "--no-lighter") opt.lighter = false;
-    else if (key == "-K") {
+    else if (key == "-k" || key == "-K") {
       opt.lighter_k = integer(value());
-      if (opt.lighter_k < 1 || opt.lighter_k > 32) throw Error("-K k-mer length must be in [1,32]");
+      if (opt.lighter_k < 1 || opt.lighter_k > 32) throw Error(key + " k-mer length must be in [1,32]");
       const auto genome = value();
-      opt.lighter_auto_genome = genome == "auto";
+      if (key == "-K" && genome == "auto") throw Error("-K requires a numeric genome size; use -k KMER auto ALPHA");
+      opt.lighter_auto_genome = key == "-k" && genome == "auto";
       opt.lighter_genome_bases = opt.lighter_auto_genome ? 5000000 : lighter_genome_size(genome);
-    } else if (key == "--lighter-coverage") {
-      opt.lighter_coverage = real(value());
-      if (opt.lighter_coverage != 0 && opt.lighter_coverage < 7)
-        throw Error("--lighter-coverage must be 0 (auto) or at least 7");
+      opt.lighter_alpha = key == "-k" ? real(value()) : 0;
+      if (key == "-k" && (opt.lighter_alpha <= 0 || opt.lighter_alpha > 1))
+        throw Error("-k alpha must be greater than 0 and at most 1");
     }
     else if (key == "--mercy") opt.no_mercy = false;
     else if (key == "--no-mercy") opt.no_mercy = true;
@@ -602,7 +609,7 @@ class Driver {
       for (const auto *key : keys) if (std::find(changes.begin(), changes.end(), key) != changes.end()) return true;
       return false;
     };
-    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases", "lighter_coverage",
+    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases", "lighter_alpha",
                                                         "lighter_auto_genome"})))
       return Rebuild::Reads;
     if (changed({"merge_pairs", "flash_min_overlap", "flash_max_overlap", "flash_max_mismatch_density",
@@ -663,8 +670,9 @@ class Driver {
       if (saved_run.value("workflow_driver", std::string()) != "native-cpp-v1")
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
       previous = saved_run.get<Options>();
-      previous.lighter_coverage = saved_run.value("lighter_coverage", 0.0);
-      previous.lighter_auto_genome = saved_run.value("lighter_auto_genome", false);
+      const auto coverage = saved_run.value("lighter_coverage", 0.0);
+      previous.lighter_alpha = saved_run.value("lighter_alpha", coverage ? 7.0 / coverage : 0.0);
+      previous.lighter_auto_genome = previous.lighter_alpha && saved_run.value("lighter_auto_genome", false);
       previous.out_dir = opt.out_dir;
       if (!saved_run.contains("reduction_k_list") && !saved_run.contains("flanking_k_list"))
         previous.legacy_k_list = true;
@@ -754,13 +762,10 @@ class Driver {
     gzclose(file);
     return first == '@';
   }
-  bool auto_size_lighter() const { return opt.lighter_coverage && opt.lighter_auto_genome; }
   std::string lighter_checkpoint() const {
-    if (auto_size_lighter())
-      return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-sized-" + Json(opt.lighter_coverage).dump();
-    if (opt.lighter_coverage)
-      return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-fixed-" +
-          Json(opt.lighter_coverage).dump() + "-g" + number(opt.lighter_genome_bases);
+    if (opt.lighter_alpha)
+      return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-alpha-" + Json(opt.lighter_alpha).dump() +
+          "-g" + (opt.lighter_auto_genome ? "auto" : number(opt.lighter_genome_bases));
     if (opt.lighter_k == 17 && opt.lighter_genome_bases == 5000000) return "lighter-v1.1.3-k17-auto-5m";
     return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-auto-" + number(opt.lighter_genome_bases);
   }
@@ -795,10 +800,10 @@ class Driver {
       const int budget = std::max(2, opt.num_cpu_threads);
       const size_t parallelism = std::min(jobs.size(), static_cast<size_t>(budget / 2));
       log("Lighter: " + number(jobs.size()) + " FASTQ libraries, " + number(parallelism) + " concurrent jobs");
-      if (auto_size_lighter())
-        log("Lighter: size each library's filters from its read bases at " + number(opt.lighter_coverage) + "x");
-      else if (opt.lighter_coverage)
-        log("Lighter: fixed coverage " + number(opt.lighter_coverage) + "x; skip coverage scan");
+      if (opt.lighter_alpha)
+        log("Lighter: fixed alpha " + number(opt.lighter_alpha) +
+            (opt.lighter_auto_genome ? "; size filters at " + number(7.0 / opt.lighter_alpha) + "x" :
+                                      "; skip coverage scan"));
       try {
         run_parallel(executable, jobs.size(), parallelism, [&](size_t i, size_t slot) {
           const int threads = budget / parallelism + (slot < budget % parallelism);
@@ -806,14 +811,9 @@ class Driver {
           // Upstream uses fixed buffers for output paths.
           if (workdir.size() > 880) throw Error("Temporary path is too long for Lighter: " + workdir);
           mkdirs(workdir);
-          Args args{"--core", "lighter"};
-          if (auto_size_lighter()) {
-            args.insert(args.end(), {"-autoGenome", number(opt.lighter_k), Json(opt.lighter_coverage).dump()});
-          } else {
-            args.insert(args.end(), {opt.lighter_coverage ? "-k" : "-K",
-                                    number(opt.lighter_k), number(opt.lighter_genome_bases)});
-            if (opt.lighter_coverage) args.push_back(Json(7.0 / opt.lighter_coverage).dump());
-          }
+          Args args{"--core", "lighter", opt.lighter_alpha ? "-k" : "-K", number(opt.lighter_k),
+                    opt.lighter_auto_genome ? "auto" : number(opt.lighter_genome_bases)};
+          if (opt.lighter_alpha) args.push_back(Json(opt.lighter_alpha).dump());
           args.insert(args.end(), {"-t", number(threads), "-od", workdir});
           for (size_t j = 0; j < jobs[i].inputs.size(); ++j) {
             const auto &source = *jobs[i].inputs[j];

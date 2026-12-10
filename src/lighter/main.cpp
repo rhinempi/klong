@@ -61,10 +61,9 @@ void PrintHelp()
 		"\t-r seq_file: seq_file is the path to the sequence file. Can use multiple -r to specifiy multiple sequence files\n"
 	        "\t             The file can be fasta and fastq, and can be gzip\'ed with extension *.gz.\n"      
 		"\t             When the input file is *.gz, the corresponding output file will also be gzip\'ed.\n"
-		"\t-k kmer_length genome_size alpha: (see README for information on setting alpha)\n"
+		"\t-k kmer_length genome_size|auto alpha: use alpha directly; auto sizes filters from read bases.\n"
 		"\t\t\t\t\tor\n"
 		"\t-K kmer_length genom_size: in this case, the genome size should be relative accurate.\n"
-		"\t-autoGenome kmer_length coverage: size filters from total read bases / coverage.\n"
 		"Other parameters:\n"
 		"\t-od output_file_directory: (default: ./)\n"
 		"\t-t num_of_threads: number of threads to use (default: 1)\n"
@@ -269,7 +268,7 @@ int main( int argc, char *argv[] )
 {
 	int kmerLength ;
 	double alpha = -1 ;
-	double sizingCoverage = 0 ;
+	bool autoGenome = false ;
 	//char *readId/**, read, *qual*/ ;
 	char buffer[1023] ;
 	double untrustF[100][100] ;
@@ -355,7 +354,8 @@ int main( int argc, char *argv[] )
 				fprintf( stderr, "Must specify k-mer length, genome size, and alpha after -k\n");
 				exit( EXIT_FAILURE );
 			}
-			genomeSize = StringToUint64( argv[i + 2] ) ;
+			autoGenome = !strcmp( argv[i + 2], "auto" ) ;
+			if ( !autoGenome ) genomeSize = StringToUint64( argv[i + 2] ) ;
 			if(i + 3 >= argc) {
 				fprintf( stderr, "Must specify k-mer length, genome size, and alpha after -k\n");
 				exit( EXIT_FAILURE );
@@ -374,26 +374,14 @@ int main( int argc, char *argv[] )
 				fprintf( stderr, "Must specify k-mer length, genome size after -K\n");
 				exit( EXIT_FAILURE );
 			}
+			if ( !strcmp( argv[i + 2], "auto" ) )
+			{
+				fprintf( stderr, "-K requires a numeric genome size; use -k KMER auto ALPHA\n" ) ;
+				exit( EXIT_FAILURE ) ;
+			}
 			genomeSize = StringToUint64( argv[i + 2] ) ;
 
 			inferAlpha = true ;
-			i += 2 ;
-		}
-		else if ( !strcmp( "-autoGenome", argv[i] ) )
-		{
-			char *end ;
-			if ( i + 2 >= argc )
-			{
-				fprintf( stderr, "-autoGenome requires k-mer length and coverage\n" ) ;
-				exit( EXIT_FAILURE ) ;
-			}
-			kmerLength = atoi( argv[i + 1] ) ;
-			sizingCoverage = strtod( argv[i + 2], &end ) ;
-			if ( *end || !isfinite( sizingCoverage ) || sizingCoverage < 7 )
-			{
-				fprintf( stderr, "-autoGenome coverage must be at least 7\n" ) ;
-				exit( EXIT_FAILURE ) ;
-			}
 			i += 2 ;
 		}
 		else if ( !strcmp( "-od", argv[i] ) )
@@ -478,7 +466,7 @@ int main( int argc, char *argv[] )
 	}
 	if ( kmerLength == -1 )
 	{
-		fprintf( stderr, "Require -k, -K or -autoGenome parameter!\n" ) ;
+		fprintf( stderr, "Require -k or -K parameter!\n" ) ;
 		exit( EXIT_FAILURE ) ;
 	}
 	if ( kmerLength > MAX_KMER_LENGTH )
@@ -492,9 +480,9 @@ int main( int argc, char *argv[] )
 		fprintf( stderr, "Can not use both -k and -K.\n" ) ;
 		exit( EXIT_FAILURE ) ;
 	}
-	if ( sizingCoverage && (kmerLength < 1 || alpha != -1 || inferAlpha || loadTrustedKmers != NULL) )
+	if ( autoGenome && (kmerLength < 1 || !(alpha > 0 && alpha <= 1) || inferAlpha || loadTrustedKmers != NULL) )
 	{
-		fprintf( stderr, "-autoGenome requires a positive k and cannot be combined with -k, -K or -loadTrustedKmers\n" ) ;
+		fprintf( stderr, "-k with auto sizing requires a positive k and 0 < alpha <= 1, without -loadTrustedKmers\n" ) ;
 		exit( EXIT_FAILURE ) ;
 	}
 
@@ -519,7 +507,7 @@ int main( int argc, char *argv[] )
 		reads.Rewind() ;
 	}
 
-	if ( sizingCoverage )
+	if ( autoGenome )
 	{
 		uint64_t totalBases = 0 ;
 		// Count all bases in the same pass that samples read qualities.
@@ -529,8 +517,10 @@ int main( int argc, char *argv[] )
 			fprintf( stderr, "Lighter: cannot size filters for an empty read library\n" ) ;
 			exit( EXIT_FAILURE ) ;
 		}
-		genomeSize = (uint64_t)ceil( (long double)totalBases / sizingCoverage ) ;
-		alpha = 7.0 / sizingCoverage ;
+		const double sizingCoverage = 7.0 / alpha ;
+		// Avoid rounding an exactly divisible size up by one due to floating-point error.
+		genomeSize = (uint64_t)ceil( nextafter( totalBases / sizingCoverage, 0.0 ) ) ;
+		if ( genomeSize == 0 ) genomeSize = 1 ;
 		snprintf( buffer, sizeof( buffer ), "Automatic genome size: %" PRIu64 " bp from %" PRIu64
 			" read bases at %.6gx (alpha %.6g)", genomeSize, totalBases, sizingCoverage, alpha ) ;
 		PrintLog( buffer ) ;
@@ -559,7 +549,7 @@ int main( int argc, char *argv[] )
 	
 	//goodQuality = GetGoodQuality( reads ) ;
 	//reads.Rewind() ;
-	if ( !sizingCoverage && !ignoreQuality )
+	if ( !autoGenome && !ignoreQuality )
 		badQuality = GetBadQuality( reads ) ;
 	if ( badQuality != '\0' )
 	{
