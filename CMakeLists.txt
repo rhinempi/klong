@@ -59,6 +59,11 @@ target_include_directories(flash PRIVATE ${ZLIB_INCLUDE_DIRS})
 set_source_files_properties(src/flash/flash.c PROPERTIES
         COMPILE_DEFINITIONS "main=main_flash")
 target_link_libraries(flash PUBLIC ${ZLIB_LIBRARIES} Threads::Threads)
+
+add_library(lighter STATIC src/lighter/main.cpp src/lighter/ErrorCorrection.cpp src/lighter/GetKmers.cpp)
+set_source_files_properties(src/lighter/main.cpp PROPERTIES COMPILE_DEFINITIONS "main=main_lighter")
+target_include_directories(lighter PRIVATE ${ZLIB_INCLUDE_DIRS})
+target_link_libraries(lighter PUBLIC ${ZLIB_LIBRARIES} Threads::Threads)
 add_subdirectory(src/minimap2)
 
 add_library(edlib STATIC src/vendor/edlib/edlib.cpp)
@@ -123,7 +128,7 @@ if (STATIC_BUILD)
     set_target_properties(megahit_core PROPERTIES LINK_SEARCH_END_STATIC ON)
 endif (STATIC_BUILD)
 
-target_link_libraries(megahit_core ${ZLIB_LIBRARIES} flash minimap2 libsais)
+target_link_libraries(megahit_core ${ZLIB_LIBRARIES} flash lighter minimap2 libsais)
 
 file(GLOB PIGZ_EMBED_DEPENDENCIES "${CMAKE_SOURCE_DIR}/src/pigz/*")
 add_custom_command(
@@ -145,7 +150,7 @@ add_executable(megahit src/native/entry.cpp src/native/platform.cpp src/native/w
         ${CMAKE_CURRENT_BINARY_DIR}/native_pigz.cpp $<TARGET_OBJECTS:megahit_objects>)
 target_include_directories(megahit PRIVATE ${ZLIB_INCLUDE_DIRS} ${BZIP2_INCLUDE_DIR})
 target_compile_definitions(megahit PRIVATE MEGAHIT_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/test_data")
-target_link_libraries(megahit ${ZLIB_LIBRARIES} ${BZIP2_LIBRARIES} flash minimap2 libsais edlib)
+target_link_libraries(megahit ${ZLIB_LIBRARIES} ${BZIP2_LIBRARIES} flash lighter minimap2 libsais edlib)
 if(STATIC_BUILD)
     set_target_properties(megahit PROPERTIES LINK_SEARCH_START_STATIC ON LINK_SEARCH_END_STATIC ON)
 endif()

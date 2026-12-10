@@ -32,6 +32,7 @@ int main_local(int argc, char **argv);
 int main_iterate(int argc, char **argv);
 int main_build_lib(int argc, char **argv);
 extern "C" int main_flash(int argc, char **argv);
+int main_lighter(int argc, char **argv);
 extern "C" int main_minimap2(int argc, char **argv);
 int main_contig_end_consensus(int argc, char **argv);
 
@@ -54,6 +55,7 @@ void show_help(const char *program_name) {
       "       iterate        extract iterative edges\n"
       "       buildlib       build read library\n"
       "       flash          merge overlapping paired-end FASTQ reads\n"
+      "       lighter        correct short-read sequencing errors\n"
       "       minimap2       align reads with bundled Minimap2\n"
       "       endconsensus   extend contig ends from SAM overhang consensus\n"
       "       count          kmer counting\n"
@@ -89,6 +91,8 @@ int megahit_core_main(int argc, char **argv) {
     return main_build_lib(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "flash") == 0) {
     return main_flash(argc - 1, argv + 1);
+  } else if (strcmp(argv[1], "lighter") == 0) {
+    return main_lighter(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "minimap2") == 0) {
     return main_minimap2(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "endconsensus") == 0) {

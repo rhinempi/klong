@@ -2,6 +2,7 @@
 #include "end_anchors.h"
 
 #include <algorithm>
+#include <bzlib.h>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include <zlib.h>
 #include "assembly/anchor_paths.h"
 #include "definitions.h"
 #include "minimap2/minimap.h"
@@ -39,6 +41,14 @@ int integer(const std::string &value) {
   if (used != value.size() || result < std::numeric_limits<int>::min() || result > std::numeric_limits<int>::max())
     throw Error("Invalid integer: " + value);
   return static_cast<int>(result);
+}
+uint64_t lighter_genome_size(const std::string &value) {
+  const char *error = "-K genome size must be a positive integer in bases";
+  if (value.empty() || value.find_first_not_of("0123456789") != std::string::npos) throw Error(error);
+  uint64_t result;
+  try { result = std::stoull(value); } catch (...) { throw Error(error); }
+  if (!result || result > std::numeric_limits<uint64_t>::max() / 2) throw Error(error);
+  return result;
 }
 double real(const std::string &value) {
   size_t used; double result;
@@ -71,6 +81,9 @@ struct Options {
   bool legacy_k_list = false;
   bool reduction_k_list_set = false, flanking_k_list_set = false;
   bool flanking_consensus_only = true;
+  bool lighter = true;
+  int lighter_k = 17;
+  uint64_t lighter_genome_bases = 500000;
   bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
   bool flanking_stitched_anchors = false;
@@ -87,7 +100,8 @@ struct Options {
       max_tip_len, bubble_level, merge_len, prune_level, num_cpu_threads, cleaning_rounds,
       mem_flag, flash_min_overlap, flash_max_overlap, flash_phred_offset, flash_min_workers, test_mode,
       auto_k, set_list_by_min_max_step, no_mercy, no_local, keep_tmp_files, kmin_1pass,
-      debug_assembly, merge_pairs, verbose, hw_accel, k_list, reduction_k_list, extension_k_list,
+      debug_assembly, merge_pairs, lighter, lighter_k, lighter_genome_bases, verbose, hw_accel, k_list,
+      reduction_k_list, extension_k_list,
       flanking_k_list, legacy_k_list, reduction_k_list_set, flanking_k_list_set,
       flanking_consensus_only, no_debug_first_flanking_consensus, flanking_end_anchors, flanking_stitched_anchors,
       reduction_end_anchors, anchor_graph_report,
@@ -100,6 +114,8 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   -1 FILES  -2 FILES            Paired-end libraries
   --12 FILES                   Interleaved paired-end libraries
   -r, --read FILES             Single-end libraries
+  --lighter / --no-lighter     Correct FASTQ before FLASH or library creation [on]
+  -K KMER GENOME_SIZE          Lighter k-mer length and estimated genome size in bases [17 500000]
   --merge-pairs                Merge paired FASTQ before binary-library creation [on]
   --no-merge-pairs             Use original mates without FLASH (also for paired FASTA)
   --flash-min-workers N        Minimum FLASH workers per library, capped by -t [2]
@@ -243,6 +259,13 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
       opt.merge_len = static_cast<int>(real(fields[0])); opt.merge_similar = real(fields[1]);
     } else if (key == "--merge-pairs") opt.merge_pairs = true;
     else if (key == "--no-merge-pairs") opt.merge_pairs = false;
+    else if (key == "--lighter") opt.lighter = true;
+    else if (key == "--no-lighter") opt.lighter = false;
+    else if (key == "-K") {
+      opt.lighter_k = integer(value());
+      if (opt.lighter_k < 1 || opt.lighter_k > 32) throw Error("-K k-mer length must be in [1,32]");
+      opt.lighter_genome_bases = lighter_genome_size(value());
+    }
     else if (key == "--mercy") opt.no_mercy = false;
     else if (key == "--no-mercy") opt.no_mercy = true;
     else if (key == "--no-local") opt.no_local = true;
@@ -344,6 +367,8 @@ class Driver {
     return name;
   }
   Options opt;
+  struct ReadInputs { Args pe1, pe2, pe12, se; };
+  ReadInputs reads;
   std::string executable, runtime_directory, input_workspace, pigz;
   std::ofstream logfile;
   Json completed = Json::object();
@@ -547,7 +572,7 @@ class Driver {
       }
     return result;
   }
-  enum class Rebuild { None, Final, Flanking, Extension, Assembly, Counts, Reads };
+  enum class Rebuild { None, Final, Flanking, Extension, Assembly, Counts, Merge, Reads };
   static int standalone_minimum(const Options &options) {
     const int k = options.flanking_k_list.back();
     if (options.max_tip_len >= 0) return std::max(options.max_tip_len + k - 1, options.min_contig_len);
@@ -562,8 +587,10 @@ class Driver {
       for (const auto *key : keys) if (std::find(changes.begin(), changes.end(), key) != changes.end()) return true;
       return false;
     };
+    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases"})))
+      return Rebuild::Reads;
     if (changed({"merge_pairs", "flash_min_overlap", "flash_max_overlap", "flash_max_mismatch_density",
-                 "flash_phred_offset"})) return Rebuild::Reads;
+                 "flash_phred_offset"})) return Rebuild::Merge;
     const bool extension = !opt.extension_k_list.empty(), reduction = !opt.reduction_k_list.empty();
     const bool flanking_schedule = changed({"flanking_k_list"});
     if (changed({"min_count", "kmin_1pass", "reduction_k_list"}) ||
@@ -595,7 +622,9 @@ class Driver {
       const bool flanking = starts(key, "flanking/"), extension = starts(key, "extension/");
       const auto stage = key.substr(flanking ? 9 : extension ? 10 : 0);
       bool keep = false;
-      if (from != Rebuild::Reads && (key == "read-library" || key == "flash-assembly-inputs-v2")) keep = true;
+      if (from != Rebuild::Reads && key == lighter_checkpoint()) keep = true;
+      else if (from != Rebuild::Reads && from != Rebuild::Merge &&
+               (key == "read-library" || key == "flash-assembly-inputs-v2")) keep = true;
       else if (from == Rebuild::Assembly)
         keep = !flanking && (starts(stage, "count-k") || starts(stage, "reduce-counted-") ||
                starts(stage, "reverse-reduction-start-graph-") || stage == "sequence-graph-k" + first_k ||
@@ -623,6 +652,9 @@ class Driver {
         previous.legacy_k_list = true;
       // Checkpoints predating this option ran with iterative read edges.
       if (!saved_run.contains("flanking_consensus_only")) previous.flanking_consensus_only = false;
+      if (!saved_run.contains("lighter")) previous.lighter = false;
+      if (previous.lighter && !saved_run.contains("lighter_genome_bases"))
+        previous.lighter_genome_bases = 5000000;
       if (!saved_run.contains("no_debug_first_flanking_consensus"))
         previous.no_debug_first_flanking_consensus = !saved_run.value("debug_first_flanking_consensus", false);
       if (!saved_run.contains("flanking_stitched_anchors") && previous.flanking_end_anchors) {
@@ -689,7 +721,94 @@ class Driver {
     return ends_with(path, ".gz") || ends_with(path, ".bz2") || path.find_first_of(" \t") != std::string::npos ?
         input_workspace + "/inpipe." + type + "." + number(index) : path;
   }
+  static bool fastq_input(const std::string &path) {
+    if (ends_with(path, ".bz2")) {
+      BZFILE *file = BZ2_bzopen(path.c_str(), "rb");
+      if (!file) throw Error("Cannot open read input " + path);
+      char first;
+      const auto bytes = BZ2_bzread(file, &first, 1);
+      BZ2_bzclose(file);
+      return bytes == 1 && first == '@';
+    }
+    gzFile file = gzopen(path.c_str(), "rb");
+    if (!file) throw Error("Cannot open read input " + path);
+    const auto first = gzgetc(file);
+    gzclose(file);
+    return first == '@';
+  }
+  std::string lighter_checkpoint() const {
+    if (opt.lighter_k == 17 && opt.lighter_genome_bases == 5000000) return "lighter-v1.1.3-k17-auto-5m";
+    return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-auto-" + number(opt.lighter_genome_bases);
+  }
+  void correct_reads() {
+    reads = {opt.pe1, opt.pe2, opt.pe12, opt.se};
+    if (!opt.lighter) return;
+    struct Job {
+      std::vector<std::string *> inputs;
+      Args outputs;
+    };
+    std::vector<Job> jobs;
+    Args expected;
+    const auto directory = opt.temp_dir + "/lighter";
+    auto add = [&](std::vector<std::string *> inputs) {
+      if (!std::all_of(inputs.begin(), inputs.end(), [](const std::string *path) { return fastq_input(*path); })) return;
+      Job job{std::move(inputs), {}};
+      for (size_t j = 0; j < job.inputs.size(); ++j) {
+        const auto suffix = ends_with(*job.inputs[j], ".gz") ? ".cor.fq.gz" : ".cor.fq";
+        job.outputs.push_back(directory + "/library." + number(jobs.size()) + ".read." + number(j) + suffix);
+        expected.push_back(job.outputs.back());
+      }
+      jobs.push_back(std::move(job));
+    };
+    for (size_t i = 0; i < reads.pe1.size(); ++i) add({&reads.pe1[i], &reads.pe2[i]});
+    for (auto &file : reads.pe12) add({&file});
+    for (auto &file : reads.se) add({&file});
+    if (jobs.empty()) return;
+
+    checkpoint(lighter_checkpoint(), expected, [&]() {
+      mkdirs(directory);
+      const auto work = temporary_directory(directory + "/work-");
+      const int budget = std::max(2, opt.num_cpu_threads);
+      const size_t parallelism = std::min(jobs.size(), static_cast<size_t>(budget / 2));
+      log("Lighter: " + number(jobs.size()) + " FASTQ libraries, " + number(parallelism) + " concurrent jobs");
+      try {
+        run_parallel(executable, jobs.size(), parallelism, [&](size_t i, size_t slot) {
+          const int threads = budget / parallelism + (slot < budget % parallelism);
+          const auto workdir = work + "/" + number(i);
+          // Upstream uses fixed buffers for output paths.
+          if (workdir.size() > 880) throw Error("Temporary path is too long for Lighter: " + workdir);
+          mkdirs(workdir);
+          Args args{"--core", "lighter", "-K", number(opt.lighter_k), number(opt.lighter_genome_bases),
+                    "-t", number(threads), "-od", workdir};
+          for (size_t j = 0; j < jobs[i].inputs.size(); ++j) {
+            const auto &source = *jobs[i].inputs[j];
+            const auto alias = workdir + "/read." + number(j) + (ends_with(source, ".gz") ? ".fq.gz" : ".fq");
+            if (ends_with(source, ".bz2")) decompress(source, alias);
+            else if (symlink(source.c_str(), alias.c_str())) throw Error("Cannot create Lighter input alias for " + source);
+            args.insert(args.end(), {"-r", alias});
+          }
+          log("Correct FASTQ library " + number(i) + " with Lighter (" + number(threads) + " threads)");
+          log("command " + executable + " " + Json(args).dump(), false);
+          return LoggedCommand{std::move(args), directory + "/library." + number(i) + ".lighter.log"};
+        });
+        for (size_t i = 0; i < jobs.size(); ++i) {
+          for (size_t j = 0; j < jobs[i].outputs.size(); ++j) {
+            const auto &output = jobs[i].outputs[j];
+            const auto source = work + "/" + number(i) + "/read." + number(j) +
+                (ends_with(output, ".gz") ? ".cor.fq.gz" : ".cor.fq");
+            if (!size(source) || (ends_with(source, ".gz") && !gzip_has_content(source)))
+              throw Error("Lighter produced no reads: " + source);
+            replace(source, output);
+          }
+        }
+        remove_tree(work);
+      } catch (...) { remove_tree(work); throw; }
+    });
+    for (const auto &job : jobs)
+      for (size_t j = 0; j < job.inputs.size(); ++j) *job.inputs[j] = job.outputs[j];
+  }
   void library() {
+    const auto &pe1 = reads.pe1, &pe2 = reads.pe2, &pe12 = reads.pe12, &se = reads.se;
     checkpoint("read-library", {lib() + ".bin", lib() + ".lib_info"}, [&]() {
       input_workspace = temporary_directory("/tmp/megahit-input-");
       std::ostringstream descriptor;
@@ -716,20 +835,20 @@ class Driver {
         return converted;
       };
       try {
-        if (opt.merge_pairs && (!opt.pe1.empty() || !opt.pe12.empty())) {
+        if (opt.merge_pairs && (!pe1.empty() || !pe12.empty())) {
           Args inputs = read_json(opt.out_dir + "/tmp/flash/assembly_inputs.json").get<Args>();
-          if (inputs.empty() && opt.se.empty()) throw Error("FLASH produced no reads for the assembly library");
+          if (inputs.empty() && se.empty()) throw Error("FLASH produced no reads for the assembly library");
           for (size_t i = 0; i < inputs.size(); ++i)
             descriptor << inputs[i] << "\nse " << add(inputs[i], "flash", i) << '\n';
         } else {
-          for (size_t i = 0; i < opt.pe12.size(); ++i)
-            descriptor << opt.pe12[i] << "\ninterleaved " << add(opt.pe12[i], "pe12", i) << '\n';
-          for (size_t i = 0; i < opt.pe1.size(); ++i)
-            descriptor << opt.pe1[i] << ',' << opt.pe2[i] << "\npe " << add(opt.pe1[i], "pe1", i) << ' '
-                       << add(opt.pe2[i], "pe2", i) << '\n';
+          for (size_t i = 0; i < pe12.size(); ++i)
+            descriptor << pe12[i] << "\ninterleaved " << add(pe12[i], "pe12", i) << '\n';
+          for (size_t i = 0; i < pe1.size(); ++i)
+            descriptor << pe1[i] << ',' << pe2[i] << "\npe " << add(pe1[i], "pe1", i) << ' '
+                       << add(pe2[i], "pe2", i) << '\n';
         }
-        for (size_t i = 0; i < opt.se.size(); ++i)
-          descriptor << opt.se[i] << "\nse " << add(opt.se[i], "se", i) << '\n';
+        for (size_t i = 0; i < se.size(); ++i)
+          descriptor << se[i] << "\nse " << add(se[i], "se", i) << '\n';
         atomic_text(lib(), descriptor.str());
         core({"buildlib", lib(), lib(), number(opt.num_cpu_threads)}, "Convert reads to binary library", true);
         for (pid_t &pid : producers) {
@@ -773,7 +892,8 @@ class Driver {
     return pigz;
   }
   void merge_reads() {
-    if (!opt.merge_pairs || (opt.pe1.empty() && opt.pe12.empty())) {
+    const auto &pe1 = reads.pe1, &pe2 = reads.pe2, &pe12 = reads.pe12;
+    if (!opt.merge_pairs || (pe1.empty() && pe12.empty())) {
       if (!opt.continue_mode) {
         remove_file(opt.out_dir + "/tmp/flash/merged.json");
         remove_file(opt.out_dir + "/tmp/flash/assembly_inputs.json");
@@ -783,12 +903,12 @@ class Driver {
     std::string directory = opt.out_dir + "/tmp/flash"; mkdirs(directory);
     std::string manifest = directory + "/merged.json";
     std::string assembly_manifest = directory + "/assembly_inputs.json";
-    const size_t libraries = opt.pe1.size() + opt.pe12.size();
+    const size_t libraries = pe1.size() + pe12.size();
     const auto unmerged_output = [&](size_t i, int mate) {
       return directory + "/library." + number(i) + ".unmerged." + number(mate) + ".fa.gz";
     };
     const auto library_inputs = [&](size_t i) {
-      return i >= opt.pe1.size() ? Args{opt.pe12[i - opt.pe1.size()]} : Args{opt.pe1[i], opt.pe2[i]};
+      return i >= pe1.size() ? Args{pe12[i - pe1.size()]} : Args{pe1[i], pe2[i]};
     };
     const auto flash_args = [&](size_t i, int threads, const std::string &work, const Args &inputs, bool direct_fasta) {
       Args args{"flash", "-t", number(threads), "-m", number(opt.flash_min_overlap),
@@ -813,7 +933,7 @@ class Driver {
         return std::any_of(files.begin(), files.end(), [](const std::string &file) { return ends_with(file, ".bz2"); });
       };
       const size_t jobs = std::min(libraries, static_cast<size_t>(std::max(1, opt.num_cpu_threads / opt.flash_min_workers)));
-      const bool serial_bzip2 = jobs > 1 && (has_bzip2(opt.pe1) || has_bzip2(opt.pe2) || has_bzip2(opt.pe12));
+      const bool serial_bzip2 = jobs > 1 && (has_bzip2(pe1) || has_bzip2(pe2) || has_bzip2(pe12));
       if (serial_bzip2) log("FLASH: using serial library processing for bzip2 input");
       if (jobs > 1 && !serial_bzip2) {
         const auto work = temporary_directory(directory + "/parallel-");
@@ -1451,7 +1571,7 @@ class Driver {
     if (opt.continue_mode && exists(opt.out_dir + "/done") && exists(final_path())) {
       log("Assembly already completed: " + final_path()); return 0;
     }
-    merge_reads(); library();
+    correct_reads(); merge_reads(); library();
     if (opt.legacy_k_list) log("Shared k list (legacy): " + Json(opt.k_list).dump());
     log("Reduction k list: " + Json(opt.reduction_k_list).dump());
     if (!opt.extension_k_list.empty()) log("Extension k list: " + Json(opt.extension_k_list).dump());

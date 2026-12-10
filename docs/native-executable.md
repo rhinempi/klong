@@ -48,11 +48,26 @@ FIFOs when constructing the binary read library. FASTA formatting is native.
 
 ## Read Preprocessing
 
-Paired FASTQ input runs through FLASH before `reads.lib.bin` is built. This is
+Bundled Lighter corrects FASTQ reads before FLASH with `-K 17 500000` by default.
+Pass `-K KMER GENOME_SIZE` to MEGAHIT to set both values, for example
+`-K 17 5000000`. The genome size is in bases. On `--continue`, omitting
+`-K` preserves the saved settings; specifying different values reruns Lighter
+and downstream stages when correction is enabled.
+Separate mates are corrected together; an interleaved file or single-end file
+is one job. Lighter does not trim or discard reads. As with FLASH, the driver
+divides the worker budget between concurrent jobs and queues the rest. Each
+Lighter job gets at least two workers, even when MEGAHIT is run with `-t 1`.
+FASTA bypasses correction. Use `--no-lighter` to keep raw reads; use `--lighter`
+to enable correction when resuming older runs that did not use it. Changing
+this option on resume rebuilds the read library and downstream stages.
+Corrected FASTQs and per-library logs are in `tmp/lighter` under the run's
+scratch directory; `--keep-tmp-files` keeps them after a successful run.
+
+Paired FASTQ input then runs through FLASH before `reads.lib.bin` is built. This is
 enabled by default (`--merge-pairs` remains accepted). Each pair contributes either
 one merged sequence, or its two unmerged mates as separate single-end sequences.
-The original mates of a successfully merged pair are not added again. Original
-`-r` single-end libraries are also retained in the binary library.
+The mates of a successfully merged pair are not added again. Corrected
+`-r` FASTQ libraries and original single-end FASTA also enter the binary library.
 
 Each paired library exports gzip FASTA under `OUT_DIR/tmp/flash/`:
 
@@ -79,8 +94,9 @@ original library order. Single-job runs and runs with bzip2 input use the existi
 serial preprocessing path.
 
 Separate and interleaved paired FASTQ, gzip, and bzip2 input are supported.
-`--no-merge-pairs` retains the original mate-based library behavior and disables
-FLASH-based consensus. Use it for paired FASTA, which FLASH does not support.
+`--no-merge-pairs` keeps the mate-based library structure and disables
+FLASH-based consensus; Lighter can still correct FASTQ. Use it for paired FASTA,
+which FLASH does not support.
 The built-in `--test` uses bundled FASTA libraries and skips FLASH.
 
 Incomplete older FLASH-enabled runs rebuild their exports, binary library, and

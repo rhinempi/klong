@@ -63,11 +63,13 @@ class NativeWorkflowTest(unittest.TestCase):
                               env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, check=check, timeout=120)
 
-    def assemble(self, label, extra=(), binary=None, reads=None, keep=True, k_list='21,39,59,79', explicit_merge=True):
+    def assemble(self, label, extra=(), binary=None, reads=None, keep=True, k_list='21,39,59,79',
+                 explicit_merge=True, lighter=False):
         output = self.root / label
         inputs = reads or ['-1', self.first, '-2', self.second]
         self.invoke(inputs + (['--keep-tmp-files'] if keep else []) +
-                    (['--k-list', k_list] if k_list else []) + (['--merge-pairs'] if explicit_merge else []) + [
+                    (['--k-list', k_list] if k_list else []) + (['--merge-pairs'] if explicit_merge else []) +
+                    ([] if lighter else ['--no-lighter']) + [
                               '--min-contig-len', '80', '-t', '2', '-m', '200000000',
                               '-o', output] + list(extra), binary=binary)
         return output
@@ -242,13 +244,75 @@ class NativeWorkflowTest(unittest.TestCase):
         bad = self.root / 'parallel invalid.fq'
         bad.write_text('@r/1\nACGT\n+\n')
         output = self.root / 'parallel flash failure'
-        result = self.invoke(['--12', f'{good},{bad}', '-t', 2, '--flash-min-workers', 1, '-o', output], check=False)
+        result = self.invoke(['--12', f'{good},{bad}', '--no-lighter', '-t', 2, '--flash-min-workers', 1,
+                              '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('library.1.flash.log', result.stderr)
         exports = output / 'tmp/flash'
         self.assertFalse((exports / 'assembly_inputs.json').exists())
         self.assertFalse((output / 'done').exists())
         self.assertFalse(list(exports.glob('parallel-*')))
+
+    def test_lighter_corrects_libraries_before_flash(self):
+        interleaved = self.root / 'lighter interleaved.fq'
+        pair_order = [record for pair in zip(self.left, self.right) for record in pair]
+        interleaved.write_text(fastq(pair_order))
+        output = self.assemble('lighter before flash', lighter=True,
+                               reads=['-1', self.first, '-2', self.second, '--12', interleaved],
+                               extra=['-t', 4])
+        options = json.loads((output / 'options.json').read_text())
+        self.assertTrue(options['lighter'])
+        corrected = output / 'tmp/lighter'
+        paths = [[corrected / 'library.0.read.0.cor.fq.gz', corrected / 'library.0.read.1.cor.fq'],
+                 [corrected / 'library.1.read.0.cor.fq']]
+        for path, records in zip(paths[0] + paths[1], (self.left, self.right, pair_order)):
+            opener = gzip.open if path.suffix == '.gz' else open
+            with opener(path, 'rt') as reads:
+                lines = reads.read().splitlines()
+            self.assertEqual(len(lines), 4 * len(records))
+            self.assertEqual([header.split()[0] for header in lines[::4]], ['@' + name for name, _ in records])
+            self.assertEqual(list(map(len, lines[1::4])), [len(seq) for _, seq in records])
+        log_path = output / 'log'
+        log = log_path.read_text()
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core"' in line]
+        correction = [args for args in commands if args[1] == 'lighter']
+        merges = [args for args in commands if args[1] == 'flash']
+        self.assertEqual(len(correction), 2)
+        self.assertEqual(len(merges), 2)
+        self.assertLess(commands.index(correction[-1]), commands.index(merges[0]))
+        for args in correction:
+            self.assertEqual(args[args.index('-K') + 1:args.index('-K') + 3], ['17', '500000'])
+            self.assertGreaterEqual(int(args[args.index('-t') + 1]), 2)
+        self.assertEqual([args.count('-r') for args in correction], [2, 1])
+        if options['num_cpu_threads'] == 4:
+            self.assertIn('2 FASTQ libraries, 2 concurrent jobs', log)
+        for args, inputs in zip(merges, paths):
+            self.assertEqual(args[-len(inputs):], list(map(str, inputs)))
+        self.assertTrue(fasta(output / 'final.contigs.fa'))
+        self.invoke(['--continue', '-o', output, '-K', 19, 750000])
+        updated_log = log_path.read_text()
+        resumed = updated_log[len(log):]
+        self.assertIn('"-K","19","750000"', resumed)
+        self.assertIn('Merge paired-end library', resumed)
+        options = json.loads((output / 'options.json').read_text())
+        self.assertEqual((options['lighter_k'], options['lighter_genome_bases']), (19, 750000))
+        self.invoke(['--continue', '-o', output, '--no-lighter'])
+        resumed = log_path.read_text()[len(updated_log):]
+        self.assertIn('Merge paired-end library', resumed)
+        self.assertNotIn('with Lighter', resumed)
+        self.assertFalse(json.loads((output / 'options.json').read_text())['lighter'])
+
+    def test_lighter_rejects_truncated_fastq_before_flash(self):
+        source = self.root / 'lighter invalid.fq'
+        source.write_text('@truncated\nACGT\n+\n')
+        output = self.root / 'lighter failure'
+        result = self.invoke(['--12', source, '-t', 1, '-o', output], check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('invalid or oversized four-line FASTQ', (output / 'tmp/lighter/library.0.lighter.log').read_text())
+        self.assertIn('with Lighter (2 threads)', (output / 'log').read_text())
+        self.assertFalse((output / 'tmp/flash/assembly_inputs.json').exists())
+        self.assertFalse((output / 'done').exists())
 
     def test_merged_unmerged_and_explicit_single_end_reads_are_retained(self):
         rng = random.Random(3192)
