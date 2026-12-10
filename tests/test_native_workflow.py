@@ -262,6 +262,7 @@ class NativeWorkflowTest(unittest.TestCase):
                                extra=['-t', 4])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['lighter'])
+        self.assertEqual(options['lighter_coverage'], 25)
         corrected = output / 'tmp/lighter'
         paths = [[corrected / 'library.0.read.0.cor.fq.gz', corrected / 'library.0.read.1.cor.fq'],
                  [corrected / 'library.1.read.0.cor.fq']]
@@ -282,21 +283,30 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(len(merges), 2)
         self.assertLess(commands.index(correction[-1]), commands.index(merges[0]))
         for args in correction:
-            self.assertEqual(args[args.index('-K') + 1:args.index('-K') + 3], ['17', '500000'])
+            self.assertEqual(args[args.index('-k') + 1:args.index('-k') + 4], ['17', '5000000', '0.28'])
             self.assertGreaterEqual(int(args[args.index('-t') + 1]), 2)
+        for i in range(2):
+            correction_log = (corrected / f'library.{i}.lighter.log').read_text()
+            self.assertNotIn('Scanning the input files to infer alpha', correction_log)
+            self.assertIn('Finish storing trusted kmers', correction_log)
         self.assertEqual([args.count('-r') for args in correction], [2, 1])
         if options['num_cpu_threads'] == 4:
             self.assertIn('2 FASTQ libraries, 2 concurrent jobs', log)
         for args, inputs in zip(merges, paths):
             self.assertEqual(args[-len(inputs):], list(map(str, inputs)))
         self.assertTrue(fasta(output / 'final.contigs.fa'))
-        self.invoke(['--continue', '-o', output, '-K', 19, 750000])
+        self.invoke(['--continue', '-o', output, '-K', 19, 750000, '--lighter-coverage', 0])
         updated_log = log_path.read_text()
         resumed = updated_log[len(log):]
         self.assertIn('"-K","19","750000"', resumed)
+        for i in range(2):
+            correction_log = (corrected / f'library.{i}.lighter.log').read_text()
+            self.assertIn('Scanning the input files to infer alpha', correction_log)
+            self.assertIn('Finish storing trusted kmers', correction_log)
         self.assertIn('Merge paired-end library', resumed)
         options = json.loads((output / 'options.json').read_text())
         self.assertEqual((options['lighter_k'], options['lighter_genome_bases']), (19, 750000))
+        self.assertEqual(options['lighter_coverage'], 0)
         self.invoke(['--continue', '-o', output, '--no-lighter'])
         resumed = log_path.read_text()[len(updated_log):]
         self.assertIn('Merge paired-end library', resumed)
@@ -1483,7 +1493,7 @@ class NativeWorkflowTest(unittest.TestCase):
                 flanking = intermediate / 'flanking'
                 pooled = flanking / 'k31.last-assembly.contigs.fa'
                 sources = [intermediate / 'k51.contigs.fa'] + [extension / f'k{k}.contigs.fa' for k in (21, 41, 61)]
-                expected_pool = [seq for source in sources for seq in fasta(source).values() if len(seq) >= 31]
+                expected_pool = [seq for source in sources for seq in fasta(source).values()]
                 self.assertCountEqual(fasta(pooled).values(), expected_pool)
                 self.assertEqual(list(flanking.glob('*.last-assembly.contigs.fa')), [pooled])
                 self.assertFalse(list(flanking.glob('*.end-contigs.fa')))
@@ -1526,8 +1536,8 @@ class NativeWorkflowTest(unittest.TestCase):
                     self.assertIn('Reuse native checkpoint: extension/assemble-k61', (output / 'log').read_text())
                     self.assertCountEqual(fasta(pooled).values(), expected_pool)
 
-    def test_initial_flanking_pool_filters_short_contigs_before_mapping(self):
-        output = self.assemble('filter first flanking pool', k_list=None, extra=[
+    def test_initial_flanking_pool_keeps_short_contigs_for_mapping(self):
+        output = self.assemble('unfiltered first flanking pool', k_list=None, extra=[
             '--reduction-k-list', '51', '--extension-k-list', '21,31,41', '--flanking-k-list', '61,81'])
         intermediate = output / 'intermediate_contigs'
         sources = [intermediate / 'k51.contigs.fa'] + [intermediate / f'extension/k{k}.contigs.fa' for k in (21, 31, 41)]
@@ -1540,8 +1550,8 @@ class NativeWorkflowTest(unittest.TestCase):
 
         checkpoint = output / 'checkpoints.native.json'
         state = json.loads(checkpoint.read_text())
-        new_key = 'flanking/cut-out-combine-min-length-k41-to-k61'
-        old_key = 'flanking/cut-out-combine-k41-to-k61'
+        new_key = 'flanking/cut-out-combine-k41-to-k61'
+        old_key = 'flanking/cut-out-combine-min-length-k41-to-k61'
         state[old_key] = state.pop(new_key)
         checkpoint.write_text(json.dumps(state))
         (output / 'done').unlink()
@@ -1549,17 +1559,15 @@ class NativeWorkflowTest(unittest.TestCase):
 
         pool = intermediate / 'flanking/k61.last-assembly.contigs.fa'
         records = fasta(pool)
-        expected = [seq for path in sources for seq in fasta(path).values() if len(seq) >= 61]
+        expected = [seq for path in sources for seq in fasta(path).values()]
         self.assertCountEqual(records.values(), expected)
         self.assertEqual(Path(str(pool) + '.info').read_text(), f'{len(expected)} {sum(map(len, expected))}\n')
-        names = {header.split()[0] for header in records}
-        for label in ('prior_1|reduction', 'extension'):
-            self.assertNotIn(f'>{label}_60', names)
-            self.assertIn(f'>{label}_61', names)
-            self.assertIn(f'>{label}_62', names)
         reference = fasta(output / 'tmp/flanking/k61/k61.contig_ends.fa')
-        self.assertEqual({header.split()[0] for header, seq in reference.items() if len(seq) in (61, 62)},
-                         {header.split()[0] for header, seq in records.items() if len(seq) in (61, 62)})
+        for path in (records, reference):
+            names = {header.split()[0] for header in path}
+            for label in ('prior_1|reduction', 'extension'):
+                for length in (60, 61, 62):
+                    self.assertIn(f'>{label}_{length}', names)
         state = json.loads(checkpoint.read_text())
         self.assertTrue(state[new_key])
         self.assertNotIn(old_key, state)

@@ -83,7 +83,8 @@ struct Options {
   bool flanking_consensus_only = true;
   bool lighter = true;
   int lighter_k = 17;
-  uint64_t lighter_genome_bases = 500000;
+  uint64_t lighter_genome_bases = 5000000;
+  double lighter_coverage = 25;
   bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
   bool flanking_stitched_anchors = false;
@@ -115,7 +116,8 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   --12 FILES                   Interleaved paired-end libraries
   -r, --read FILES             Single-end libraries
   --lighter / --no-lighter     Correct FASTQ before FLASH or library creation [on]
-  -K KMER GENOME_SIZE          Lighter k-mer length and estimated genome size in bases [17 500000]
+  -K KMER GENOME_SIZE          Lighter k-mer length and estimated genome size in bases [17 5000000]
+  --lighter-coverage X         Fixed coverage [25]; use 0 for automatic estimation
   --merge-pairs                Merge paired FASTQ before binary-library creation [on]
   --no-merge-pairs             Use original mates without FLASH (also for paired FASTA)
   --flash-min-workers N        Minimum FLASH workers per library, capped by -t [2]
@@ -265,6 +267,10 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
       opt.lighter_k = integer(value());
       if (opt.lighter_k < 1 || opt.lighter_k > 32) throw Error("-K k-mer length must be in [1,32]");
       opt.lighter_genome_bases = lighter_genome_size(value());
+    } else if (key == "--lighter-coverage") {
+      opt.lighter_coverage = real(value());
+      if (opt.lighter_coverage != 0 && opt.lighter_coverage < 7)
+        throw Error("--lighter-coverage must be 0 (auto) or at least 7");
     }
     else if (key == "--mercy") opt.no_mercy = false;
     else if (key == "--no-mercy") opt.no_mercy = true;
@@ -587,7 +593,7 @@ class Driver {
       for (const auto *key : keys) if (std::find(changes.begin(), changes.end(), key) != changes.end()) return true;
       return false;
     };
-    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases"})))
+    if (changed({"lighter"}) || (opt.lighter && changed({"lighter_k", "lighter_genome_bases", "lighter_coverage"})))
       return Rebuild::Reads;
     if (changed({"merge_pairs", "flash_min_overlap", "flash_max_overlap", "flash_max_mismatch_density",
                  "flash_phred_offset"})) return Rebuild::Merge;
@@ -647,6 +653,7 @@ class Driver {
       if (saved_run.value("workflow_driver", std::string()) != "native-cpp-v1")
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
       previous = saved_run.get<Options>();
+      previous.lighter_coverage = saved_run.value("lighter_coverage", 0.0);
       previous.out_dir = opt.out_dir;
       if (!saved_run.contains("reduction_k_list") && !saved_run.contains("flanking_k_list"))
         previous.legacy_k_list = true;
@@ -695,9 +702,11 @@ class Driver {
     if (opt.continue_mode && saved_run.value("input_signatures", Json()) != fingerprint)
       throw Error("Input files changed since the native run; use a fresh output directory");
     Json saved = opt;
+    saved["lighter_coverage"] = opt.lighter_coverage;
     Args changes;
     if (opt.continue_mode) {
-      const Json before = previous;
+      Json before = previous;
+      before["lighter_coverage"] = previous.lighter_coverage;
       for (auto it = saved.begin(); it != saved.end(); ++it)
         if (before.at(it.key()) != it.value()) changes.push_back(it.key());
     }
@@ -737,6 +746,9 @@ class Driver {
     return first == '@';
   }
   std::string lighter_checkpoint() const {
+    if (opt.lighter_coverage)
+      return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-fixed-" +
+          Json(opt.lighter_coverage).dump() + "-g" + number(opt.lighter_genome_bases);
     if (opt.lighter_k == 17 && opt.lighter_genome_bases == 5000000) return "lighter-v1.1.3-k17-auto-5m";
     return "lighter-v1.1.3-k" + number(opt.lighter_k) + "-auto-" + number(opt.lighter_genome_bases);
   }
@@ -771,6 +783,8 @@ class Driver {
       const int budget = std::max(2, opt.num_cpu_threads);
       const size_t parallelism = std::min(jobs.size(), static_cast<size_t>(budget / 2));
       log("Lighter: " + number(jobs.size()) + " FASTQ libraries, " + number(parallelism) + " concurrent jobs");
+      if (opt.lighter_coverage)
+        log("Lighter: fixed coverage " + number(opt.lighter_coverage) + "x; skip coverage scan");
       try {
         run_parallel(executable, jobs.size(), parallelism, [&](size_t i, size_t slot) {
           const int threads = budget / parallelism + (slot < budget % parallelism);
@@ -778,8 +792,10 @@ class Driver {
           // Upstream uses fixed buffers for output paths.
           if (workdir.size() > 880) throw Error("Temporary path is too long for Lighter: " + workdir);
           mkdirs(workdir);
-          Args args{"--core", "lighter", "-K", number(opt.lighter_k), number(opt.lighter_genome_bases),
-                    "-t", number(threads), "-od", workdir};
+          Args args{"--core", "lighter", opt.lighter_coverage ? "-k" : "-K",
+                    number(opt.lighter_k), number(opt.lighter_genome_bases)};
+          if (opt.lighter_coverage) args.push_back(Json(7.0 / opt.lighter_coverage).dump());
+          args.insert(args.end(), {"-t", number(threads), "-od", workdir});
           for (size_t j = 0; j < jobs[i].inputs.size(); ++j) {
             const auto &source = *jobs[i].inputs[j];
             const auto alias = workdir + "/read." + number(j) + (ends_with(source, ".gz") ? ".fq.gz" : ".fq");
@@ -1347,14 +1363,10 @@ class Driver {
     if (stage == CutOutStage::Pool) {
       const auto combined = contig(to) + ".last-assembly";
       backbone = combined + ".contigs.fa";
-      const size_t min_length = seeding && assembly_phase == Phase::Flanking ? to : 0;
-      const auto pool_stage = min_length ? "cut-out-combine-min-length-" : "cut-out-combine-";
-      checkpoint(pool_stage + transition, {backbone, backbone + ".info"}, [&]() {
-        const auto stats = combine_flanking_assemblies(earlier_assemblies, original, backbone, min_length);
-        log("Pool " + number(stats.retained) + " full contigs from " + number(earlier_assemblies.size() + 1) +
+      checkpoint("cut-out-combine-" + transition, {backbone, backbone + ".info"}, [&]() {
+        const auto total = combine_flanking_assemblies(earlier_assemblies, original, backbone);
+        log("Pool " + number(total) + " full contigs from " + number(earlier_assemblies.size() + 1) +
             " assemblies for flanking k = " + number(to));
-        if (min_length)
-          log("Exclude " + number(stats.too_short) + " pooled contigs shorter than " + number(min_length) + " bp");
       });
       if (with_local) {
         local_input = combined + ".local.fa";

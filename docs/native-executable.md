@@ -48,11 +48,15 @@ FIFOs when constructing the binary read library. FASTA formatting is native.
 
 ## Read Preprocessing
 
-Bundled Lighter corrects FASTQ reads before FLASH with `-K 17 500000` by default.
-Pass `-K KMER GENOME_SIZE` to MEGAHIT to set both values, for example
-`-K 17 5000000`. The genome size is in bases. On `--continue`, omitting
-`-K` preserves the saved settings; specifying different values reruns Lighter
-and downstream stages when correction is enabled.
+Bundled Lighter corrects FASTQ reads before FLASH. The defaults are
+`-K 17 5000000 --lighter-coverage 25`. Fixed 25x coverage skips the preliminary
+coverage scan and uses a sampling rate of `7 / 25 = 0.28`. The k-mer sampling
+and trusted-k-mer passes still run. Set `--lighter-coverage 0` to use automatic
+estimation instead.
+Pass `-K KMER GENOME_SIZE` to set the k-mer length and the estimated genome
+size in bases. The genome size still sizes Lighter's Bloom filters when
+coverage is fixed. On `--continue`, omitted options preserve the saved values;
+overrides rerun Lighter and downstream stages when correction is enabled.
 Separate mates are corrected together; an interleaved file or single-end file
 is one job. Lighter does not trim or discard reads. As with FLASH, the driver
 divides the worker budget between concurrent jobs and queues the rest. Each
@@ -172,9 +176,8 @@ megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
 
 The extension rounds use separate 290 nt ends for long contigs and whole
 contigs of 580 nt or less. The first flanking k pools the full reduction
-seed and all extension assemblies. Contigs shorter than that first flanking k
-are omitted from the pool before mapping or graph construction; the source
-assemblies are unchanged. Each subsequent flanking k uses the
+seed and all extension assemblies, including contigs shorter than the first
+flanking k. Each subsequent flanking k uses the
 preceding flanking assembly in full. Each transition that uses consensus or
 local assembly runs it on its full source assembly. The k lists can overlap
 or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and
