@@ -85,6 +85,7 @@ class SequenceLibCollection {
 
   void SetPath(const std::string &path) { path_ = path; }
   std::pair<int64_t, int64_t> GetSize() const;
+  std::pair<int64_t, int64_t> ReadMetadata(SeqPackage *pkg = nullptr);
   void Read(SeqPackage *pkg, bool reverse_seq = false);
   size_t size() const { return libs_.size(); }
   const SequenceLib &GetLib(size_t id) const { return libs_[id]; }

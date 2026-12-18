@@ -3,11 +3,11 @@
 The native workflow handles mapping, consensus, and checkpoints in C++.
 See [native executable and resume details](native-executable.md).
 
-The default schedule assembles reduction k61, runs cut-out extension at
-k21, k31, and k41, then flanks at k81, k101, k121, and k141. The first
-flanking graph uses pooled full contigs from reduction and extension, with
-Minimap2 consensus enabled by default. Subsequent flanking targets above
-k100 use local de Bruijn graph assembly and iterative read edges.
+The default schedule starts with initial assembly at k61, runs cut-out
+extension at k21, k31, and k41, then flanks at k81, k101, k121, and k141.
+The first flanking graph pools full contigs from initial assembly and
+extension, with Minimap2 consensus enabled by default. Subsequent flanking
+targets above k100 use local de Bruijn graph assembly and iterative read edges.
 
 During extension and after the first flanking graph through k100, consensus runs:
 
@@ -23,9 +23,9 @@ During extension and after the first flanking graph through k100, consensus runs
    input, following the configured flanking list. At these k values, iterative
    read edges are off by default; `--flanking-read-edges` enables them.
 
-In the default workflow, reduction contigs seed only the first flanking
-graph. Later graphs use the previous flanking assembly and local sequences
-from it, even when the next flanking k equals a reduction k.
+In the default workflow, contigs from initial assembly seed only the first
+flanking graph. Later graphs use the previous flanking assembly and local
+sequences from it, even when the next flanking k equals an initial assembly k.
 
 With `--flanking-end-anchors`, rounds before the last two use separate 290 nt
 end fragments and full contigs of 580 nt or less as the backbone. The
@@ -36,13 +36,13 @@ those reads are selected using the corresponding full backbone.
 
 With `--extension-k-list`, the cut-out rounds run separately before
 flanking. The first flanking round uses the pool of full assemblies from
-extension and its reduction seed; later flanking rounds use the preceding
-flanking assembly in full. Flanking seed graphs through k100 have no `.local.fa`;
+extension and the initial assembly that seeded it. Later flanking rounds use
+the preceding flanking assembly in full. Flanking seed graphs through k100 have no `.local.fa`;
 later graphs use consensus through k100 and local assembly above k100.
 
 Flanking uses
 `intermediate_contigs/flanking/kN.*` and `tmp/flanking/kN/` to avoid overwriting
-reduction and extension outputs. Final contigs are merged from the flanking
+initial assembly and extension outputs. Final contigs are merged from the flanking
 phase. Exported contig ends, consensus files, and alignments survive normal
 scratch cleanup.
 
@@ -53,8 +53,8 @@ disables this preprocessing and FLASH-based consensus; without these inputs the
 consensus FASTA is empty and its info file is `0 0`. High-k local assembly
 is independent of the FLASH exports. `--no-local` disables local-contig
 publication and graph input entirely. Custom lists start flanking at the first flanking k,
-which can differ from the smallest reduction k used as the source. Workflows
-without a reduction list retain their increasing-k path without a handoff.
+which can differ from the smallest initial assembly k used as the source.
+Workflows without an initial assembly list follow their increasing-k path.
 
 ## Files
 
@@ -201,7 +201,7 @@ sequences; `reads.lib.bin` remains unchanged.
 Mapping and consensus have independent completion records. Input/reference
 changes invalidate reuse; unchanged extraction preserves its timestamp so
 mapping reuse remains possible. This does not fix the separately documented
-pre-existing full-workflow reduction-stage resume issue. Use a fresh output
+pre-existing full-workflow initial assembly resume issue. Use a fresh output
 directory to apply the new local algorithm to runs completed with legacy local
 assembly checkpoints. The extended-only algorithm version invalidates older
 unfiltered consensus completion records when consensus is executed again.

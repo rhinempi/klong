@@ -1,86 +1,184 @@
-//
-// Created by vout on 7/13/19.
-//
-
 #ifndef MEGAHIT_LOCALASM_MAPPING_RESULT_H
 #define MEGAHIT_LOCALASM_MAPPING_RESULT_H
 
+#include <algorithm>
+#include <array>
+#include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <deque>
+#include <fstream>
+#include <mutex>
+#include <stdexcept>
+#include <string>
 #include <vector>
+#include <unistd.h>
 #include "hash_mapper.h"
-#include "kmlib/kmbitvector.h"
+#include "parallel_hashmap/phmap.h"
 
 class MappingResultCollector {
  public:
-  explicit MappingResultCollector(size_t n_ref)
-      : fwd_mappings_(n_ref), bwd_mappings_(n_ref), locks_(n_ref) {}
+  struct Candidate {
+    uint64_t rank;
+    uint64_t read_offset;
+  };
+  using EndCandidates = std::vector<Candidate>;
+  enum : size_t { kContigsPerPartition = 512 };
+
+  MappingResultCollector(size_t n_ref, const std::string &output,
+                         size_t buffered_groups = 1u << 21)
+      : counts_(n_ref * 2),
+        partitions_((n_ref + kContigsPerPartition - 1) / kContigsPerPartition),
+        spill_prefix_(output + ".reads.XXXXXX"),
+        groups_per_partition_(std::max<size_t>(1, buffered_groups /
+                               std::max<size_t>(1, partitions_.size()))) {}
+
+  ~MappingResultCollector() {
+    if (spill_dir_.empty()) return;
+    for (size_t i = 0; i < partitions_.size(); ++i) {
+      if (partitions_[i].spilled) std::remove(SpillPath(i).c_str());
+    }
+    rmdir(spill_dir_.c_str());
+  }
 
   unsigned AddSingle(const MappingRecord &rec, int32_t contig_len,
-                     int32_t read_len, int32_t local_range) {
-    unsigned ret = 0;
-
+                     int32_t read_len, int32_t local_range, uint64_t offset) {
     if (rec.contig_to < local_range && rec.query_from != 0 &&
         rec.query_to == read_len - 1) {
-      locks_.lock(rec.contig_id);
-      fwd_mappings_[rec.contig_id].push_back(EncodeMappingRead(
-          rec.contig_to, 0, rec.mismatch, rec.strand, rec.query_id));
-      locks_.unlock(rec.contig_id);
-      ret++;
-    } else if (rec.contig_from + local_range >= contig_len &&
-               rec.query_to < read_len - 1 && rec.query_from == 0) {
-      locks_.lock(rec.contig_id);
-      bwd_mappings_[rec.contig_id].push_back(
-          EncodeMappingRead(contig_len - 1 - rec.contig_from, 0, rec.mismatch,
-                            rec.strand, rec.query_id));
-      locks_.unlock(rec.contig_id);
-      ret++;
+      Add(rec.contig_id, 0, EncodeMappingRead(
+          rec.contig_to, 0, rec.mismatch, rec.strand, rec.query_id), offset);
+      return 1;
     }
-
-    return ret;
+    if (rec.contig_from + local_range >= contig_len &&
+        rec.query_to < read_len - 1 && rec.query_from == 0) {
+      Add(rec.contig_id, 1, EncodeMappingRead(
+          contig_len - 1 - rec.contig_from, 0, rec.mismatch, rec.strand,
+          rec.query_id), offset);
+      return 1;
+    }
+    return 0;
   }
 
   unsigned AddMate(const MappingRecord &rec1, const MappingRecord &rec2,
-                   int32_t contig_len, uint64_t mate_id, int32_t local_range) {
+                   int32_t contig_len, uint64_t mate_id, int32_t local_range,
+                   uint64_t mate_offset) {
     if (rec2.valid && rec2.contig_id == rec1.contig_id) return 0;
-    unsigned ret = 0;
 
     if (rec1.contig_to < local_range && rec1.strand == 1) {
-      locks_.lock(rec1.contig_id);
-      fwd_mappings_[rec1.contig_id].push_back(EncodeMappingRead(
-          rec1.contig_to, 1, rec1.mismatch, rec1.strand, mate_id));
-      locks_.unlock(rec1.contig_id);
-      ret++;
-    } else if (rec1.contig_from + local_range >= contig_len &&
-               rec1.strand == 0) {
-      locks_.lock(rec1.contig_id);
-      bwd_mappings_[rec1.contig_id].push_back(
-          EncodeMappingRead(contig_len - 1 - rec1.contig_from, 1, rec1.mismatch,
-                            rec1.strand, mate_id));
-      locks_.unlock(rec1.contig_id);
-      ret++;
+      Add(rec1.contig_id, 0, EncodeMappingRead(
+          rec1.contig_to, 1, rec1.mismatch, rec1.strand, mate_id), mate_offset);
+      return 1;
     }
-
-    return ret;
+    if (rec1.contig_from + local_range >= contig_len && rec1.strand == 0) {
+      Add(rec1.contig_id, 1, EncodeMappingRead(
+          contig_len - 1 - rec1.contig_from, 1, rec1.mismatch, rec1.strand,
+          mate_id), mate_offset);
+      return 1;
+    }
+    return 0;
   }
 
-  const std::deque<uint64_t> &GetMappingResults(int64_t contig_id,
-                                                uint8_t strand) {
-    auto &results = strand == 0 ? fwd_mappings_ : bwd_mappings_;
-    auto &ret = results[contig_id];
-    std::sort(ret.begin(), ret.end());
-    return ret;
+  // Write bounded partial selections between batches, outside the mapping threads.
+  void SpillFullPartitions() {
+    for (size_t i = 0; i < partitions_.size(); ++i) {
+      auto &partition = partitions_[i];
+      if (partition.groups.size() <= groups_per_partition_) continue;
+      if (spill_dir_.empty()) {
+        std::vector<char> path(spill_prefix_.begin(), spill_prefix_.end());
+        path.push_back(0);
+        const char *directory = mkdtemp(path.data());
+        if (!directory) throw std::runtime_error("Cannot create " + spill_prefix_);
+        spill_dir_ = directory;
+      }
+      const auto path = SpillPath(i);
+      partition.spilled = true;
+      std::ofstream out(path, std::ios::binary | std::ios::app);
+      for (const auto &group : partition.groups) {
+        out.write(reinterpret_cast<const char *>(&group.first), sizeof(group.first));
+        out.write(reinterpret_cast<const char *>(&group.second), sizeof(group.second));
+      }
+      out.close();
+      if (!out) throw std::runtime_error("Cannot write " + path);
+      decltype(partition.groups){}.swap(partition.groups);
+      ++spills_;
+    }
   }
 
-  static uint64_t GetContigAbsPos(uint64_t encoded) {
-    return encoded >> (44u + 1u + 4u);
-  }
+  size_t partition_count() const { return partitions_.size(); }
+  size_t spills() const { return spills_; }
 
-  static uint64_t GetReadId(uint64_t encoded) {
-    return encoded & ((1ull << 44u) - 1);
+  std::vector<EndCandidates> TakePartition(size_t i, size_t min_reads) {
+    auto &partition = partitions_[i];
+    if (partition.spilled) {
+      const auto path = SpillPath(i);
+      std::ifstream in(path, std::ios::binary);
+      uint64_t key;
+      BestCandidates candidates;
+      while (in.read(reinterpret_cast<char *>(&key), sizeof(key))) {
+        if (!in.read(reinterpret_cast<char *>(&candidates), sizeof(candidates))) {
+          throw std::runtime_error("Truncated local assembly candidates: " + path);
+        }
+        auto &group = partition.groups[key];
+        for (auto candidate : candidates.reads) group.Insert(candidate);
+      }
+      if (!in.eof() || in.bad() || in.gcount() != 0) {
+        throw std::runtime_error("Cannot read " + path);
+      }
+      in.close();
+      if (std::remove(path.c_str()) != 0) {
+        throw std::runtime_error("Cannot remove " + path);
+      }
+      partition.spilled = false;
+    }
+    const size_t first_end = i * kContigsPerPartition * 2;
+    std::vector<EndCandidates> ends(
+        std::min<size_t>(kContigsPerPartition * 2, counts_.size() - first_end));
+    for (const auto &group : partition.groups) {
+      const auto end = group.first >> kGroupingBits;
+      if (counts_[first_end + end] <= min_reads) continue;
+      for (auto candidate : group.second.reads) {
+        if (candidate.rank != kEmptyRank) ends[end].push_back(candidate);
+      }
+    }
+    decltype(partition.groups){}.swap(partition.groups);
+    return ends;
   }
 
  private:
+  enum : uint64_t { kEmptyRank = UINT64_MAX, kGroupingBits = 16 };
+
+  struct BestCandidates {
+    std::array<Candidate, 3> reads{{
+        {kEmptyRank, 0}, {kEmptyRank, 0}, {kEmptyRank, 0}}};
+
+    void Insert(Candidate candidate) {
+      for (auto &read : reads) {
+        if (candidate.rank < read.rank) std::swap(read, candidate);
+      }
+    }
+  };
+
+  struct Partition {
+    std::mutex mutex;
+    phmap::flat_hash_map<uint64_t, BestCandidates> groups;
+    bool spilled{false};
+  };
+
+  void Add(size_t contig_id, uint8_t strand, uint64_t rank, uint64_t offset) {
+    auto &partition = partitions_[contig_id / kContigsPerPartition];
+    const uint64_t end = (contig_id % kContigsPerPartition) * 2 + strand;
+    // Keep the original grouping key, which includes the mate bit.
+    const uint64_t key = (end << kGroupingBits) | (rank >> (44u + 1u + 4u));
+    std::lock_guard<std::mutex> guard(partition.mutex);
+    ++counts_[contig_id * 2 + strand];
+    partition.groups[key].Insert({rank, offset});
+  }
+
+  std::string SpillPath(size_t partition) const {
+    return spill_dir_ + "/" + std::to_string(partition);
+  }
+
   static uint64_t EncodeMappingRead(uint32_t contig_offset, uint8_t is_mate,
                                     uint32_t mismatch, uint8_t strand,
                                     uint64_t read_id) {
@@ -88,15 +186,16 @@ class MappingResultCollector {
     assert(strand <= 1);
     uint64_t ret = contig_offset;
     ret = (ret << 1u) | is_mate;
-    ret = (ret << 4u) | (mismatch < 15 ? mismatch : 15u);
+    ret = (ret << 4u) | std::min(mismatch, 15u);
     ret = (ret << 1u) | strand;
-    ret = (ret << 44u) | read_id;  // 44 bits for read id
-    return ret;
+    return (ret << 44u) | read_id;
   }
 
-  std::vector<std::deque<uint64_t>> fwd_mappings_;
-  std::vector<std::deque<uint64_t>> bwd_mappings_;
-  AtomicBitVector locks_;
+  std::vector<size_t> counts_;
+  std::deque<Partition> partitions_;
+  std::string spill_prefix_, spill_dir_;
+  size_t groups_per_partition_;
+  size_t spills_{0};
 };
 
 #endif  // MEGAHIT_LOCALASM_MAPPING_RESULT_H

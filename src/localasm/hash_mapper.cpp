@@ -65,19 +65,18 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
   bool contig_reverse = false;
   reader.ReadAll(&refseq_, contig_reverse);
 
-  size_t sz = refseq_.seq_count();
+  const size_t sz = refseq_.seq_count();
   size_t n_kmers = 0;
-
-#pragma omp parallel for reduction(+ : n_kmers)
   for (size_t i = 0; i < sz; ++i) {
-    n_kmers +=
-        (refseq_.GetSeqView(i).length() - seed_kmer_size + sparsity) / sparsity;
+    const auto length = refseq_.GetSeqView(i).length();
+    if (length >= static_cast<unsigned>(seed_kmer_size)) {
+      n_kmers += (length - seed_kmer_size) / sparsity + 1;
+    }
   }
 
   index_.reserve(n_kmers);
-  SpinLock mapper_lock;
-
-#pragma omp parallel for
+  // The flat table serializes insertions. Use a single writer to avoid
+  // contention on the table while building the read-only mapper index.
   for (size_t i = 0; i < sz; ++i) {
     TKmer key;
     auto contig_view = refseq_.GetSeqView(i);
@@ -88,7 +87,6 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
                       seed_kmer_size);
       auto kmer = key.unique_format(seed_kmer_size);
       auto offset = EncodeContigOffset(contig_view.id(), j, key != kmer);
-      std::lock_guard<SpinLock> lk(mapper_lock);
       auto res = index_.emplace(kmer, offset);
       if (!res.second) {
         res.first->second |= 1ULL << 63;

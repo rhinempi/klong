@@ -86,9 +86,9 @@ struct Options {
        no_local = false, keep_tmp_files = false, kmin_1pass = false,
        debug_assembly = false, merge_pairs = true, verbose = false, hw_accel = true;
   std::vector<int> k_list{21, 29, 39, 59, 79, 99, 119, 141};
-  std::vector<int> reduction_k_list, extension_k_list, flanking_k_list;
+  std::vector<int> initial_k_list, extension_k_list, flanking_k_list;
   bool legacy_k_list = false;
-  bool reduction_k_list_set = false, flanking_k_list_set = false;
+  bool initial_k_list_set = false, flanking_k_list_set = false;
   bool flanking_consensus_only = true;
   bool samtools_consensus = false;
   bool lighter = false;
@@ -99,7 +99,7 @@ struct Options {
   bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
   bool flanking_stitched_anchors = false;
-  bool reduction_end_anchors = false;
+  bool initial_end_anchors = false;
   bool anchor_graph_report = false;
   bool anchor_graph_thread = false;
   int anchor_max_mismatches = -1;
@@ -113,10 +113,10 @@ struct Options {
       mem_flag, flash_min_overlap, flash_max_overlap, flash_phred_offset, flash_min_workers, test_mode,
       auto_k, set_list_by_min_max_step, no_local, keep_tmp_files, kmin_1pass,
       debug_assembly, merge_pairs, lighter, lighter_k, lighter_genome_bases, verbose, hw_accel, k_list,
-      reduction_k_list, extension_k_list,
-      flanking_k_list, legacy_k_list, reduction_k_list_set, flanking_k_list_set,
+      initial_k_list, extension_k_list,
+      flanking_k_list, legacy_k_list, initial_k_list_set, flanking_k_list_set,
       flanking_consensus_only, no_debug_first_flanking_consensus, flanking_end_anchors, flanking_stitched_anchors,
-      reduction_end_anchors, anchor_graph_report,
+      initial_end_anchors, anchor_graph_report,
       anchor_graph_thread, anchor_max_mismatches, anchor_min_identity, pe1, pe2, pe12, se)
 };
 Json saved_options(const Options &options) {
@@ -128,13 +128,14 @@ Json saved_options(const Options &options) {
 }
 struct AssemblyPreset {
   const char *description;
-  std::vector<int> reduction, extension, flanking;
+  int initial_k;
+  std::vector<int> extension, flanking;
 };
 
 const AssemblyPreset assembly_presets[] = {
-    {"Normal datasets", {51}, {21, 31, 41}, {61, 81, 101, 121, 141}},
-    {"Large or complex datasets (default)", {61}, {21, 31, 41}, {81, 101, 121, 141}},
-    {"Reads shorter than 100 nt", {51}, {21, 31, 41}, {61, 75, 95}},
+    {"Normal datasets", 51, {21, 31, 41}, {61, 81, 101, 121, 141}},
+    {"Large or complex datasets (default)", 61, {21, 31, 41}, {81, 101, 121, 141}},
+    {"Reads shorter than 100 nt", 51, {21, 31, 41}, {61, 75, 95}},
 };
 const auto &default_assembly_preset = assembly_presets[1];
 
@@ -167,8 +168,8 @@ Minimap2 consensus:
   --no-local                   Disable Minimap2 consensus and read-based local assembly
 
 Assembly:
-  --reduction-k-list LIST      Override the reduction k-mer list
-  --reduction-end-anchors      Opt into anchors in descending reduction [off by default]
+  --initial-k N                Set the initial assembly k-mer size (odd, 15-255)
+  --initial-end-anchors        Use end anchors during multi-k initial assembly [off by default]
   --extension-k-list LIST      Set the k-mer list for separate cut-out rounds
   --flanking-k-list LIST       Override the flanking k-mer list
   --flanking-consensus-only    Skip iterative edges in extension and flanking through k100 [default]
@@ -182,7 +183,7 @@ Assembly:
   --no-anchor-graph-thread     In anchor mode, restore from raw SdBG unitigs [default]
   --anchor-max-mismatches N    Report short-seed matches; allow N substitutions in a full anchor (0-8)
   --anchor-min-identity PCT    Enable gapped flanking alignment at this minimum identity (e.g. 30)
-  --k-list LIST                Legacy shared list: reduction k<=60, flanking all
+  --k-list LIST                Legacy shared list: initial assembly k<=60, flanking all
   --k-min N --k-max N --k-step N  Override k-list; odd k, even step <=28
   --min-count N                Minimum edge multiplicity [2]
   --count-backend ggcat|legacy Initial read counter [ggcat in bundled builds]
@@ -201,7 +202,7 @@ Assembly:
   for (size_t i = 0; i < sizeof(assembly_presets) / sizeof(assembly_presets[0]); ++i) {
     const auto &preset = assembly_presets[i];
     out << "      " << i + 1 << "  " << preset.description
-        << "\n         Reduction " << Json(preset.reduction).dump()
+        << "\n         Initial assembly k" << preset.initial_k
         << "   Extension " << Json(preset.extension).dump()
         << "   Flanking " << Json(preset.flanking).dump() << '\n';
   }
@@ -216,9 +217,9 @@ Resources and output:
   --force --verbose --test --no-human-readable-output
   -h, --help  -v, --version
 
-Reduction/merge follows its own list, then consensus flanking restarts at the
-first flanking k and follows its own list. Phase-specific options override the
-shared list for that phase. Reduction steps must be <=28, flanking steps <=40.
+Use --initial-k to override the preset's initial assembly k. Extension and
+flanking follow their own lists with adjacent steps of at most 40.
+Phase-specific options override the shared list for that phase.
 Flanking rounds above k100 use local assembly and iterative edges.
 The final executable contains the assembly core, Lighter, FLASH, Minimap2,
 and optional pigz; gzip fallback uses zlib.
@@ -232,13 +233,15 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
   if (argc == 1) throw Error(workflow_help());
   Args pe1, pe2, pe12, se;
   bool preset_requested = false, shared_list_requested = false;
-  bool reduction_list_requested = false, extension_list_requested = false, flanking_list_requested = false;
+  bool initial_list_requested = false, extension_list_requested = false, flanking_list_requested = false;
   for (int i = 1; i < argc; ++i) {
     std::string key = argv[i], attached;
     if (key.compare(0, 2, "--") == 0) {
       auto position = key.find('=');
       if (position != std::string::npos) { attached = key.substr(position + 1); key.resize(position); }
     } else if (key.size() > 2 && key[0] == '-') { attached = key.substr(2); key.resize(2); }
+    if (key == "--reduction-k-list") key = "--initial-k-list";
+    if (key == "--reduction-end-anchors") key = "--initial-end-anchors";
     auto value = [&]() {
       if (!attached.empty()) { std::string result = attached; attached.clear(); return result; }
       if (++i >= argc) throw Error("Missing value for " + key);
@@ -284,10 +287,15 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "--flash-max-overlap") opt.flash_max_overlap = integer(value());
     else if (key == "--flash-max-mismatch-density") opt.flash_max_mismatch_density = real(value());
     else if (key == "--flash-phred-offset") opt.flash_phred_offset = integer(value());
-    else if (key == "--reduction-k-list" || key == "--extension-k-list" || key == "--flanking-k-list") {
-      auto &list = key == "--reduction-k-list" ? opt.reduction_k_list :
+    else if (key == "--initial-k") {
+      opt.initial_k_list = {integer(value())};
+      opt.initial_k_list_set = initial_list_requested = true;
+      opt.auto_k = false;
+    }
+    else if (key == "--initial-k-list" || key == "--extension-k-list" || key == "--flanking-k-list") {
+      auto &list = key == "--initial-k-list" ? opt.initial_k_list :
                    key == "--extension-k-list" ? opt.extension_k_list : opt.flanking_k_list;
-      if (key == "--reduction-k-list") opt.reduction_k_list_set = reduction_list_requested = true;
+      if (key == "--initial-k-list") opt.initial_k_list_set = initial_list_requested = true;
       else if (key == "--flanking-k-list") opt.flanking_k_list_set = flanking_list_requested = true;
       else extension_list_requested = true;
       list.clear(); for (const auto &k : split(value())) list.push_back(integer(k));
@@ -340,7 +348,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "--no-debug-first-flanking-consensus") opt.no_debug_first_flanking_consensus = true;
     else if (key == "--flanking-end-anchors") opt.flanking_end_anchors = true;
     else if (key == "--flanking-stitched-anchors") opt.flanking_stitched_anchors = true;
-    else if (key == "--reduction-end-anchors") opt.reduction_end_anchors = true;
+    else if (key == "--initial-end-anchors") opt.initial_end_anchors = true;
     else if (key == "--anchor-graph-report") opt.anchor_graph_report = true;
     else if (key == "--anchor-graph-thread") opt.anchor_graph_thread = true;
     else if (key == "--no-anchor-graph-thread") opt.anchor_graph_thread = false;
@@ -377,18 +385,18 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
   if (!pe12.empty()) opt.pe12 = std::move(pe12);
   if (!se.empty()) opt.se = std::move(se);
   if (shared_list_requested || preset_requested) {
-    opt.reduction_k_list_set = reduction_list_requested;
+    opt.initial_k_list_set = initial_list_requested;
     opt.flanking_k_list_set = flanking_list_requested;
-    if (!reduction_list_requested) opt.reduction_k_list.clear();
+    if (!initial_list_requested) opt.initial_k_list.clear();
     if (!flanking_list_requested) opt.flanking_k_list.clear();
   }
   if (preset_requested) {
     if (shared_list_requested)
       throw Error("Numbered presets cannot be combined with --k-list or --k-min/--k-max/--k-step; use phase-specific overrides");
     opt.legacy_k_list = opt.set_list_by_min_max_step = opt.auto_k = false;
-    opt.reduction_k_list_set = opt.flanking_k_list_set = true;
+    opt.initial_k_list_set = opt.flanking_k_list_set = true;
     const auto &preset = assembly_presets[opt.presets.front() - '1'];
-    if (!reduction_list_requested) opt.reduction_k_list = preset.reduction;
+    if (!initial_list_requested) opt.initial_k_list = {preset.initial_k};
     if (!extension_list_requested) opt.extension_k_list = preset.extension;
     if (!flanking_list_requested) opt.flanking_k_list = preset.flanking;
   }
@@ -397,7 +405,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
 struct EarlyTerminate { int k; };
 
 class Driver {
-  enum class Phase { Reduction, Extension, Flanking };
+  enum class Phase { InitialAssembly, Extension, Flanking };
   static bool local_assembly_round(Phase target_phase, int k) {
     return target_phase == Phase::Flanking && k > 100;
   }
@@ -437,7 +445,7 @@ class Driver {
   std::ofstream logfile;
   Json completed = Json::object();
   Json visited = Json::object();
-  Phase assembly_phase = Phase::Reduction;
+  Phase assembly_phase = Phase::InitialAssembly;
   bool resume_valid = true;
   uint64_t host_mem = 0;
   std::vector<pid_t> producers;
@@ -453,13 +461,13 @@ class Driver {
     std::string directory = opt.temp_dir + "/" + phase() + "k" + number(k);
     mkdirs(directory); return directory + "/" + number(k);
   }
-  std::string reduction_path(int k, const std::string &type) const {
+  std::string initial_assembly_path(int k, const std::string &type) const {
     std::string directory = opt.temp_dir + "/k" + number(k) + "/" + type;
     mkdirs(directory); return directory + "/" + number(k);
   }
-  std::string read_count(int k) const { return reduction_path(k, "read_count"); }
+  std::string read_count(int k) const { return initial_assembly_path(k, "read_count"); }
   int initial_k() const {
-    if (!opt.reduction_k_list.empty()) return opt.reduction_k_list.front();
+    if (!opt.initial_k_list.empty()) return opt.initial_k_list.front();
     return opt.extension_k_list.empty() ? opt.flanking_k_list.front() : opt.extension_k_list.front();
   }
   std::string lib() const { return opt.temp_dir + "/reads.lib"; }
@@ -569,14 +577,14 @@ class Driver {
         throw Error("k-list must increase strictly, with adjacent difference <=28");
     }
     opt.k_min = opt.k_list.front(); opt.k_max = opt.k_list.back();
-    if (opt.reduction_k_list.empty()) {
+    if (opt.initial_k_list.empty()) {
       if (opt.legacy_k_list) {
-        for (int k : opt.k_list) if (k <= 60) opt.reduction_k_list.push_back(k);
-      } else opt.reduction_k_list = default_assembly_preset.reduction;
+        for (int k : opt.k_list) if (k <= 60) opt.initial_k_list.push_back(k);
+      } else opt.initial_k_list = {default_assembly_preset.initial_k};
     }
     if (opt.flanking_k_list.empty())
       opt.flanking_k_list = opt.legacy_k_list ? opt.k_list : default_assembly_preset.flanking;
-    if (!opt.continue_mode && !opt.legacy_k_list && !opt.reduction_k_list_set && !opt.flanking_k_list_set &&
+    if (!opt.continue_mode && !opt.legacy_k_list && !opt.initial_k_list_set && !opt.flanking_k_list_set &&
         opt.extension_k_list.empty() && !opt.flanking_end_anchors && !opt.flanking_stitched_anchors)
       opt.extension_k_list = default_assembly_preset.extension;
     auto check_list = [&](const std::vector<int> &list, const std::string &name, int max_step) {
@@ -588,7 +596,7 @@ class Driver {
           throw Error(name + " must increase strictly, with adjacent difference <=" + number(max_step));
       }
     };
-    check_list(opt.reduction_k_list, "reduction-k-list", 28);
+    check_list(opt.initial_k_list, "initial assembly k", 28);
     check_list(opt.extension_k_list, "extension-k-list", 40);
     check_list(opt.flanking_k_list, "flanking-k-list", 40);
     if (!opt.extension_k_list.empty()) {
@@ -598,11 +606,11 @@ class Driver {
     }
     if (opt.flanking_end_anchors && opt.flanking_stitched_anchors)
       throw Error("Choose either --flanking-end-anchors or --flanking-stitched-anchors");
-    if (opt.anchor_graph_report && !opt.flanking_stitched_anchors && !opt.reduction_end_anchors)
-      throw Error("--anchor-graph-report requires --flanking-stitched-anchors or --reduction-end-anchors");
-    if (opt.flanking_end_anchors && !opt.reduction_end_anchors &&
+    if (opt.anchor_graph_report && !opt.flanking_stitched_anchors && !opt.initial_end_anchors)
+      throw Error("--anchor-graph-report requires --flanking-stitched-anchors or --initial-end-anchors");
+    if (opt.flanking_end_anchors && !opt.initial_end_anchors &&
         (opt.anchor_graph_thread || opt.anchor_max_mismatches >= 0))
-      throw Error("Anchor matching options require --flanking-stitched-anchors or --reduction-end-anchors");
+      throw Error("Anchor matching options require --flanking-stitched-anchors or --initial-end-anchors");
     if (opt.anchor_min_identity && (!opt.flanking_stitched_anchors || opt.anchor_graph_thread || opt.anchor_max_mismatches >= 0))
       throw Error("--anchor-min-identity requires raw --flanking-stitched-anchors without --anchor-max-mismatches");
     if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
@@ -648,8 +656,8 @@ class Driver {
     if (options.max_tip_len >= 0) return std::max(options.max_tip_len + k - 1, options.min_contig_len);
     return std::max(std::min(k * 3 - 1, int(options.min_contig_len * 1.5)), options.min_contig_len);
   }
-  static int reduction_anchor_length(const Options &options) {
-    return std::max({100, options.flanking_k_list.back(), options.reduction_k_list.back(),
+  static int initial_anchor_length(const Options &options) {
+    return std::max({100, options.flanking_k_list.back(), options.initial_k_list.back(),
                      options.extension_k_list.empty() ? 0 : options.extension_k_list.back()});
   }
   Rebuild resume_rebuild(const Options &previous, const Args &changes) const {
@@ -662,20 +670,20 @@ class Driver {
       return Rebuild::Reads;
     if (changed({"merge_pairs", "flash_min_overlap", "flash_max_overlap", "flash_max_mismatch_density",
                  "flash_phred_offset"})) return Rebuild::Merge;
-    const bool extension = !opt.extension_k_list.empty(), reduction = !opt.reduction_k_list.empty();
+    const bool extension = !opt.extension_k_list.empty(), initial = !opt.initial_k_list.empty();
     const bool flanking_schedule = changed({"flanking_k_list"});
-    if (changed({"min_count", "count_backend", "kmin_1pass", "reduction_k_list"}) ||
+    if (changed({"min_count", "count_backend", "kmin_1pass", "initial_k_list"}) ||
         (opt.legacy_k_list && (opt.auto_k || previous.auto_k) && changed({"k_list", "auto_k", "legacy_k_list"})) ||
-        (!reduction && changed({"extension_k_list"})) ||
-        (!reduction && !extension && flanking_schedule))
+        (!initial && changed({"extension_k_list"})) ||
+        (!initial && !extension && flanking_schedule))
       return Rebuild::Counts;
     const bool anchor_options = changed({"anchor_graph_report", "anchor_graph_thread",
                                          "anchor_min_identity", "anchor_max_mismatches"});
     if (changed({"min_contig_len", "max_tip_len", "bubble_level", "merge_len", "merge_similar", "prune_level",
-                 "prune_depth", "cleaning_rounds", "disconnect_ratio", "low_local_ratio", "reduction_end_anchors"}) ||
+                 "prune_depth", "cleaning_rounds", "disconnect_ratio", "low_local_ratio", "initial_end_anchors"}) ||
         previous.flanking_k_list.empty() || standalone_minimum(previous) != standalone_minimum(opt) ||
-        (reduction && opt.reduction_end_anchors &&
-         (anchor_options || reduction_anchor_length(previous) != reduction_anchor_length(opt))))
+        (initial && opt.initial_end_anchors &&
+         (anchor_options || initial_anchor_length(previous) != initial_anchor_length(opt))))
       return Rebuild::Assembly;
     if (changed({"extension_k_list"}) ||
         (extension && changed({"flanking_consensus_only", "no_local", "samtools_consensus"})))
@@ -683,8 +691,8 @@ class Driver {
     if (flanking_schedule || anchor_options ||
         changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local",
                  "samtools_consensus"}) ||
-        ((extension || reduction) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
-      return extension || reduction ? Rebuild::Flanking : Rebuild::Assembly;
+        ((extension || initial) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
+      return extension || initial ? Rebuild::Flanking : Rebuild::Assembly;
     return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
   }
   void invalidate_checkpoints(Rebuild from) {
@@ -720,6 +728,14 @@ class Driver {
       saved_run = read_json(opt.out_dir + "/options.json");
       if (saved_run.value("workflow_driver", std::string()) != "native-cpp-v1")
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
+      const std::pair<const char *, const char *> renamed_options[] = {
+          {"initial_k_list", "reduction_k_list"},
+          {"initial_k_list_set", "reduction_k_list_set"},
+          {"initial_end_anchors", "reduction_end_anchors"},
+      };
+      for (const auto &field : renamed_options)
+        if (!saved_run.contains(field.first) && saved_run.contains(field.second))
+          saved_run[field.first] = saved_run.at(field.second);
       previous = saved_run.get<Options>();
       previous.count_backend = saved_run.value("count_backend", std::string("legacy"));
       previous.samtools_consensus = saved_run.value("samtools_consensus", false);
@@ -727,7 +743,7 @@ class Driver {
       previous.lighter_alpha = saved_run.value("lighter_alpha", coverage ? 7.0 / coverage : 0.0);
       previous.lighter_auto_genome = previous.lighter_alpha && saved_run.value("lighter_auto_genome", false);
       previous.out_dir = opt.out_dir;
-      if (!saved_run.contains("reduction_k_list") && !saved_run.contains("flanking_k_list"))
+      if (!saved_run.contains("initial_k_list") && !saved_run.contains("flanking_k_list"))
         previous.legacy_k_list = true;
       // Checkpoints predating this option ran with iterative read edges.
       if (!saved_run.contains("flanking_consensus_only")) previous.flanking_consensus_only = false;
@@ -789,13 +805,13 @@ class Driver {
     const bool removing_legacy_mercy = opt.continue_mode && !saved_run.value("no_mercy", true);
     if (removing_legacy_mercy) {
       // Shared schedules could add mercy edges to the initial graph in either build mode.
-      const bool shared_schedule = previous.reduction_k_list.empty() && previous.extension_k_list.empty();
-      // Older versions could also add them when the reduction and flanking seeds shared a k.
-      const bool matching_seed = previous.reduction_k_list.size() == 1 &&
-          (previous.flanking_k_list.empty() || previous.reduction_k_list.front() == previous.flanking_k_list.front());
+      const bool shared_schedule = previous.initial_k_list.empty() && previous.extension_k_list.empty();
+      // Older versions could also add them when the initial assembly and flanking shared a k.
+      const bool matching_seed = previous.initial_k_list.size() == 1 &&
+          (previous.flanking_k_list.empty() || previous.initial_k_list.front() == previous.flanking_k_list.front());
       bool rebuild_first_graph = shared_schedule;
       if (matching_seed) {
-        const auto k = number(previous.reduction_k_list.front());
+        const auto k = number(previous.initial_k_list.front());
         const auto clean_key = "sequence-graph-no-mercy-k" + k;
         if (completed.value(clean_key, false)) {
           completed["sequence-graph-k" + k] = true;
@@ -988,8 +1004,8 @@ class Driver {
       for (int k : opt.k_list) if (k < maximum + 20) adjusted.push_back(k);
       if (!adjusted.empty()) {
         opt.k_list = adjusted; opt.k_min = adjusted.front(); opt.k_max = adjusted.back();
-        opt.flanking_k_list = adjusted; opt.reduction_k_list.clear();
-        for (int k : adjusted) if (k <= 60) opt.reduction_k_list.push_back(k);
+        opt.flanking_k_list = adjusted; opt.initial_k_list.clear();
+        for (int k : adjusted) if (k <= 60) opt.initial_k_list.push_back(k);
       }
     }
   }
@@ -1197,7 +1213,7 @@ class Driver {
       if (pack_edges) {
         const auto packed = work + "/packed";
         core({"pack-unitig-edges", number(k), fasta, packed},
-             "Pack GGCAT edges for reduction k = " + number(k));
+             "Pack GGCAT edges for multi-k initial assembly at k = " + number(k));
         clear_edges(prefix);
         replace(packed + ".edges.0", prefix + ".edges.0");
         replace(packed + ".edges.info", prefix + ".edges.info");
@@ -1229,7 +1245,7 @@ class Driver {
       });
       return;
     }
-    const bool pack_edges = opt.reduction_k_list.size() > 1;
+    const bool pack_edges = opt.initial_k_list.size() > 1;
     const auto receipt = output + ".count-source";
     Args outputs{receipt};
     if (exists(receipt)) {
@@ -1283,7 +1299,7 @@ class Driver {
   }
   void reduce(int from, int to) {
     std::string input = from == initial_k() ? graph(from) : read_count(from);
-    std::string longer = read_count(to), output = reduction_path(from, "reduced_edges");
+    std::string longer = read_count(to), output = initial_assembly_path(from, "reduced_edges");
     checkpoint("reduce-counted-v4-k" + number(from) + "-k" + number(to), {output + ".edges.info"}, [&]() {
       if (!exists(input + ".edges.info") || !exists(longer + ".edges.info")) throw Error("Missing reduction input edges");
       clear_edges(output);
@@ -1299,8 +1315,8 @@ class Driver {
                 const std::string &anchor_source = "", size_t anchor_end_length = 0,
                 bool anchor_stitched_only = false) {
     int final_k = opt.flanking_k_list.back();
-    const bool reducing = assembly_phase == Phase::Reduction && !opt.reduction_k_list.empty();
-    const bool in_final_phase = !reducing && assembly_phase != Phase::Extension;
+    const bool in_initial_assembly = assembly_phase == Phase::InitialAssembly && !opt.initial_k_list.empty();
+    const bool in_final_phase = !in_initial_assembly && assembly_phase != Phase::Extension;
     const bool final_round = in_final_phase && k == final_k;
     std::string prefix = anchor_output.empty() ? contig(k) : anchor_output;
     Args outputs{prefix + ".contigs.fa", prefix + ".contigs.fa.info",
@@ -1314,7 +1330,7 @@ class Driver {
     if (!graph_report.empty()) outputs.push_back(graph_report);
     if (!threaded.empty()) outputs.push_back(threaded);
     const std::string stage = std::string(!anchor_output.empty() ? "assemble-anchor-unitigs-k" :
-                                          reducing ? "assemble-reverse-reduction-k" : "assemble-k") + number(k);
+                                          in_initial_assembly ? "assemble-reverse-reduction-k" : "assemble-k") + number(k);
     double tip = opt.max_tip_len;
     if (tip == -1 && k * 3 - 1 > opt.min_contig_len * 1.5) tip = std::max(1.0, opt.min_contig_len * 1.5 + 1 - k);
     Args args{"assemble", "-s", input, "-o", prefix,
@@ -1695,14 +1711,14 @@ class Driver {
     const auto stage = to == pool_k ? CutOutStage::Pool : to == ks.back() ? CutOutStage::Whole : CutOutStage::Ends;
     cut_out_transition(from, to, source, seeding, earlier_assemblies, stage);
   }
-  int run_extension_and_flanking(int current, bool reduction_seed) {
+  int run_extension_and_flanking(int current, bool initial_seed) {
     Args earlier_assemblies;
-    const auto reduction_source = reduction_seed ? contig(current) : "";
+    const auto initial_source = initial_seed ? contig(current) : "";
     assembly_phase = Phase::Extension;
-    if (reduction_seed) {
+    if (initial_seed) {
       const int first = opt.extension_k_list.front();
-      log("Start cut-out extension at k = " + number(first) + " from reduction k = " + number(current));
-      cut_out_transition(current, first, reduction_source, true, earlier_assemblies, CutOutStage::Ends);
+      log("Start cut-out extension at k = " + number(first) + " from initial assembly k = " + number(current));
+      cut_out_transition(current, first, initial_source, true, earlier_assemblies, CutOutStage::Ends);
       current = first;
     }
     for (int next : opt.extension_k_list) if (next > current) {
@@ -1722,42 +1738,42 @@ class Driver {
     }
     return current;
   }
-  enum class AnchorStage { Reduction, FlankingSeed, FlankingIteration };
+  enum class AnchorStage { InitialAssembly, FlankingSeed, FlankingIteration };
   void anchor_transition(int from, int to, const std::string &source, AnchorStage stage) {
-    const bool reducing = stage == AnchorStage::Reduction;
-    const size_t end_length = reducing ? reduction_anchor_length(opt) : kFlankingAnchorEndLength;
-    const bool use_threaded = !reducing && opt.anchor_graph_thread;
-    const bool best_hit = !reducing && !use_threaded;
-    const std::string output = reducing ? reduction_path(to, "assembly_graph") : graph(to);
-    const std::string reduced_edges = reducing ? reduction_path(to, "reduced_edges") : "";
+    const bool in_initial_assembly = stage == AnchorStage::InitialAssembly;
+    const size_t end_length = in_initial_assembly ? initial_anchor_length(opt) : kFlankingAnchorEndLength;
+    const bool use_threaded = !in_initial_assembly && opt.anchor_graph_thread;
+    const bool best_hit = !in_initial_assembly && !use_threaded;
+    const std::string output = in_initial_assembly ? initial_assembly_path(to, "assembly_graph") : graph(to);
+    const std::string reduced_edges = in_initial_assembly ? initial_assembly_path(to, "reduced_edges") : "";
     const std::string original = source + ".contigs.fa";
     const std::string anchors = output + ".anchors.fa", no_bubbles = output + ".anchors.bubble.fa";
     const std::string outward = output + ".outward.fa", raw = output + ".anchor-unitigs";
     const bool seeding = stage == AnchorStage::FlankingSeed;
-    const bool with_consensus = !reducing && use_consensus(Phase::Flanking, to);
-    const bool with_local_assembly = !reducing && use_local_assembly(Phase::Flanking, to);
-    const bool with_iterative_edges = !reducing && use_iterative_edges(Phase::Flanking, from, to, seeding);
+    const bool with_consensus = !in_initial_assembly && use_consensus(Phase::Flanking, to);
+    const bool with_local_assembly = !in_initial_assembly && use_local_assembly(Phase::Flanking, to);
+    const bool with_iterative_edges = !in_initial_assembly && use_iterative_edges(Phase::Flanking, from, to, seeding);
     if (with_consensus || with_local_assembly)
       prepare_local(Phase::Flanking, from, to, original, seeding ? seed_ends(to) : ends(from), source + ".local.fa",
                     seeding ? "anchor-seed-" : "");
     Args inputs{anchors, anchors + ".info"};
     if (with_iterative_edges) inputs.push_back(no_bubbles);
     if (with_consensus) inputs.insert(inputs.end(), {outward, outward + ".info"});
-    const std::string anchor_stage = reducing ? "end-anchors-k" : "end-anchors-290-k";
+    const std::string anchor_stage = in_initial_assembly ? "end-anchors-k" : "end-anchors-290-k";
     checkpoint(anchor_stage + number(from) + "-to-k" + number(to), inputs, [&]() {
       write_end_anchors(original, anchors, end_length);
       if (with_iterative_edges) atomic_text(no_bubbles, "");
       if (with_consensus) write_outward_consensus(source + ".local.fa", outward, end_length);
       log("Prepare " + number(end_length) + " bp end anchors for " +
-          (reducing ? "reduction" : "flanking") + " k = " + number(to));
+          (in_initial_assembly ? "initial assembly" : "flanking") + " k = " + number(to));
     });
     if (with_iterative_edges) iterate(from, to, anchors, no_bubbles, "iterate-anchors-k");
-    checkpoint(graph_checkpoint("anchor-graph-k" + number(to), reducing ? Phase::Reduction : Phase::Flanking, to),
+    checkpoint(graph_checkpoint("anchor-graph-k" + number(to), in_initial_assembly ? Phase::InitialAssembly : Phase::Flanking, to),
                {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(to, output, from);
       args.insert(args.end(), common.begin(), common.end());
       args.insert(args.end(), {"--contig", anchors});
-      if (reducing) args.insert(args.end(), {"--input_prefix", reduced_edges});
+      if (in_initial_assembly) args.insert(args.end(), {"--input_prefix", reduced_edges});
       else if (with_iterative_edges) args.insert(args.end(), {"--input_prefix", output});
       if (with_consensus) args.insert(args.end(), {"--local_contig", outward});
       else if (with_local_assembly) args.insert(args.end(), {"--local_contig", source + ".local.fa"});
@@ -1772,7 +1788,7 @@ class Driver {
         opt.anchor_max_mismatches >= 0 ? target + ".anchor-matches.tsv" : "";
     Args restored{target + ".contigs.fa", target + ".contigs.fa.info"};
     if (!report.empty()) restored.push_back(report);
-    if (reducing) restored.insert(restored.end(), {target + ".bubble_seq.fa", target + ".bubble_seq.fa.info"});
+    if (in_initial_assembly) restored.insert(restored.end(), {target + ".bubble_seq.fa", target + ".bubble_seq.fa.info"});
     const std::string restore_stage = (use_threaded ?
         "restore-mixed-flanking-anchors-v2" : best_hit ? "restore-best-hit-flanking-anchors" :
         opt.anchor_max_mismatches > 0 ? "restore-short-seed-anchors" : "restore-reduction-anchors-only") +
@@ -1786,7 +1802,7 @@ class Driver {
                                        target + ".contigs.fa", end_length, to, opt.num_cpu_threads,
                                        opt.anchor_max_mismatches, report,
                                        use_threaded ? raw_unitigs : "", best_hit, min_identity);
-      if (reducing) {
+      if (in_initial_assembly) {
         // Ordinary flanking can use the restored contigs, but not synthetic graph alternatives.
         atomic_text(target + ".bubble_seq.fa", "");
         atomic_text(target + ".bubble_seq.fa.info", "0 0\n");
@@ -1811,8 +1827,8 @@ class Driver {
         });
       };
       const auto &ks = assembly_phase == Phase::Extension ? opt.extension_k_list :
-                       assembly_phase == Phase::Flanking || opt.reduction_k_list.empty() ?
-                       opt.flanking_k_list : opt.reduction_k_list;
+                       assembly_phase == Phase::Flanking || opt.initial_k_list.empty() ?
+                       opt.flanking_k_list : opt.initial_k_list;
       for (const auto &name : entries(contig_dir())) {
         for (int assembled_k : ks) {
           if (assembled_k <= k && name == "k" + number(assembled_k) + ".final.contigs.fa")
@@ -1862,23 +1878,25 @@ class Driver {
     }
     correct_reads(); merge_reads(); library();
     if (opt.legacy_k_list) log("Shared k list (legacy): " + Json(opt.k_list).dump());
-    log("Reduction k list: " + Json(opt.reduction_k_list).dump());
+    if (opt.initial_k_list.size() == 1) log("Initial assembly k: " + number(opt.initial_k_list.front()));
+    else log("Initial assembly k list: " + Json(opt.initial_k_list).dump());
     if (!opt.extension_k_list.empty()) log("Extension k list: " + Json(opt.extension_k_list).dump());
     log("Flanking k list: " + Json(opt.flanking_k_list).dump());
     const int first_flanking_k = opt.flanking_k_list.front();
     if (use_consensus(Phase::Flanking, first_flanking_k) &&
-        (!opt.reduction_k_list.empty() || !opt.extension_k_list.empty()))
+        (!opt.initial_k_list.empty() || !opt.extension_k_list.empty()))
       log("Enable Minimap2 consensus for first flanking k = " + number(first_flanking_k));
     else if (!local_assembly_round(Phase::Flanking, first_flanking_k))
       log("Skip alignment and consensus for flanking k = " + number(first_flanking_k));
     if (opt.flanking_consensus_only)
       log("Consensus-only mode for extension and flanking through k = 100: no iterative read-derived edges");
     try {
-      const auto &reduction = opt.reduction_k_list;
+      const auto &initial = opt.initial_k_list;
       const bool separate_extension = !opt.extension_k_list.empty();
-      if (separate_extension && reduction.empty()) assembly_phase = Phase::Extension;
+      if (!initial.empty()) log("Start initial assembly");
+      if (separate_extension && initial.empty()) assembly_phase = Phase::Extension;
       int first = initial_k();
-      bool first_built = opt.kmin_1pass && reduction.empty();
+      bool first_built = opt.kmin_1pass && initial.empty();
       if (first_built) {
         std::string output = graph(first);
         checkpoint("first-one-pass", {output + ".sdbg_info"}, [&]() {
@@ -1888,26 +1906,26 @@ class Driver {
           core(args, "Build first graph in one pass");
         });
       } else count(first, true);
-      for (size_t i = 1; i < reduction.size(); ++i) {
-        int from = reduction[i - 1], to = reduction[i];
+      for (size_t i = 1; i < initial.size(); ++i) {
+        int from = initial[i - 1], to = initial[i];
         count(to, false);
         reduce(from, to);
       }
       int current;
-      if (!reduction.empty()) {
-        current = reduction.back();
-        if (reduction.size() == 1) { graph_sequences(current, 0); assemble(current, graph(current)); }
+      if (!initial.empty()) {
+        current = initial.back();
+        if (initial.size() == 1) { graph_sequences(current, 0); assemble(current, graph(current)); }
         else {
-          std::string output = reduction_path(current, "assembly_graph");
+          std::string output = initial_assembly_path(current, "assembly_graph");
           graph_edges(current, read_count(current), output, "reverse-reduction-start-graph-k" + number(current));
           assemble(current, output);
-          for (size_t i = reduction.size() - 1; i > 0; --i) {
-            int target = reduction[i - 1];
-            if (opt.reduction_end_anchors) {
-              anchor_transition(current, target, contig(current), AnchorStage::Reduction);
+          for (size_t i = initial.size() - 1; i > 0; --i) {
+            int target = initial[i - 1];
+            if (opt.initial_end_anchors) {
+              anchor_transition(current, target, contig(current), AnchorStage::InitialAssembly);
             } else {
-              std::string target_graph = reduction_path(target, "assembly_graph");
-              graph_edges(target, reduction_path(target, "reduced_edges"), target_graph,
+              std::string target_graph = initial_assembly_path(target, "assembly_graph");
+              graph_edges(target, initial_assembly_path(target, "reduced_edges"), target_graph,
                           "reverse-reduction-graph-k" + number(current) + "-to-k" + number(target), current);
               assemble(target, target_graph);
             }
@@ -1920,10 +1938,10 @@ class Driver {
         assemble(current, graph(current));
       }
       if (separate_extension) {
-        current = run_extension_and_flanking(current, !reduction.empty());
+        current = run_extension_and_flanking(current, !initial.empty());
       } else {
         Args earlier_flanking_assemblies;
-        if (!reduction.empty()) {
+        if (!initial.empty()) {
           const auto source = contig(current);
           const int source_k = current;
           start_flanking();

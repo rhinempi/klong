@@ -548,8 +548,8 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_resume_rebuilds_graphs_affected_by_legacy_mercy(self):
         shared = ['--k-list', '61,79']
-        phased = ['--reduction-k-list', '21', '--flanking-k-list', '31,41']
-        matching = ['--reduction-k-list', '21', '--flanking-k-list', '21,31']
+        phased = ['--initial-k-list', '21', '--flanking-k-list', '31,41']
+        matching = ['--initial-k-list', '21', '--flanking-k-list', '21,31']
         for label, flags, expected in (
                 ('shared counted', shared, 'Resume at native stage: sequence-graph-k61'),
                 ('shared one pass', shared + ['--kmin-1pass'], 'Resume at native stage: first-one-pass'),
@@ -615,8 +615,8 @@ class NativeWorkflowTest(unittest.TestCase):
         self.invoke(['--continue', '-o', output])
         self.assertEqual(json.loads(options_path.read_text())['merge_dedup'], 'bloom')
         del options['merge_dedup']
-        for key in ('reduction_k_list', 'flanking_k_list', 'legacy_k_list',
-                    'reduction_k_list_set', 'flanking_k_list_set'):
+        for key in ('initial_k_list', 'flanking_k_list', 'legacy_k_list',
+                    'initial_k_list_set', 'flanking_k_list_set'):
             options.pop(key, None)
         options_path.write_text(json.dumps(options))
         final = output / 'final.contigs.fa'
@@ -629,37 +629,63 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_numbered_assembly_presets(self):
         help_text = self.invoke(['--help']).stdout
+        self.assertIn('--initial-k N', help_text)
+        self.assertNotIn('--initial-k-list', help_text)
+        self.assertIn('--initial-end-anchors', help_text)
         schedules = {
             '1': ([51], [61, 81, 101, 121, 141]),
             '2': ([61], [81, 101, 121, 141]),
             '3': ([51], [61, 75, 95]),
         }
-        for preset, (reduction, flanking) in schedules.items():
+        for preset, (initial, flanking) in schedules.items():
             with self.subTest(preset=preset):
                 output = self.assemble(f'numbered preset {preset}', k_list=None, extra=['--presets', preset])
                 options = json.loads((output / 'options.json').read_text())
                 self.assertEqual(options['presets'], preset)
                 self.assertFalse(options['lighter'])
                 self.assertFalse((output / 'tmp/lighter').exists())
-                self.assertEqual(options['reduction_k_list'], reduction)
+                self.assertEqual(options['initial_k_list'], initial)
                 self.assertEqual(options['extension_k_list'], [21, 31, 41])
                 self.assertEqual(options['flanking_k_list'], flanking)
                 displayed = re.search(
-                    rf'^      {preset}  .+\n         Reduction (\[.*?\]) +Extension (\[.*?\]) +Flanking (\[.*?\])$',
+                    rf'^      {preset}  .+\n         Initial assembly k(\d+) +Extension (\[.*?\]) +Flanking (\[.*?\])$',
                     help_text, flags=re.MULTILINE)
                 self.assertIsNotNone(displayed)
-                for phase, values in zip(('reduction', 'extension', 'flanking'), displayed.groups()):
+                self.assertEqual([int(displayed[1])], options['initial_k_list'])
+                for phase, values in zip(('extension', 'flanking'), displayed.groups()[1:]):
                     self.assertEqual(json.loads(values), options[f'{phase}_k_list'])
                 self.assertEqual(options['min_count'], 2)
                 self.assertFalse(options['auto_k'])
                 self.assertTrue((output / f'intermediate_contigs/flanking/k{flanking[-1]}.contigs.fa').exists())
 
+    def test_initial_assembly_resumes_with_legacy_option_names(self):
+        output = self.assemble('legacy initial assembly', k_list=None, extra=[
+            '--initial-k-list', '31,41', '--initial-end-anchors', '--flanking-k-list', '41,61'])
+        options_path = output / 'options.json'
+        options = json.loads(options_path.read_text())
+        renamed = ('initial_k_list', 'initial_k_list_set', 'initial_end_anchors')
+        expected = {key: options[key] for key in renamed}
+        for key in renamed:
+            options[key.replace('initial_', 'reduction_', 1)] = options.pop(key)
+        options_path.write_text(json.dumps(options))
+
+        final = output / 'final.contigs.fa'
+        before = final.read_bytes()
+        final.unlink()
+        (output / 'done').unlink()
+        resumed = self.invoke(['--continue', '-o', output,
+                               '--reduction-k-list=31,41', '--reduction-end-anchors'])
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k41', resumed.stderr)
+        self.assertEqual(final.read_bytes(), before)
+        saved = json.loads(options_path.read_text())
+        self.assertEqual({key: saved[key] for key in renamed}, expected)
+
     def test_numbered_preset_phase_overrides_on_continue(self):
         output = self.assemble('override numbered preset', k_list=None, extra=['--presets', '2'])
-        self.invoke(['--continue', '-o', output, '--extension-k-list', '21,31',
+        self.invoke(['--continue', '-o', output, '--initial-k=53', '--extension-k-list', '21,31',
                      '--presets', '3', '--flanking-k-list', '63,83'])
         options = json.loads((output / 'options.json').read_text())
-        self.assertEqual(options['reduction_k_list'], [51])
+        self.assertEqual(options['initial_k_list'], [53])
         self.assertEqual(options['extension_k_list'], [21, 31])
         self.assertEqual(options['flanking_k_list'], [63, 83])
         self.assertTrue((output / 'intermediate_contigs/flanking/k83.contigs.fa').exists())
@@ -682,15 +708,16 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_default_phase_k_lists_and_resume(self):
         output = self.assemble('default phase lists', k_list=None)
         options = json.loads((output / 'options.json').read_text())
-        self.assertEqual(options['reduction_k_list'], [61])
+        self.assertEqual(options['initial_k_list'], [61])
         self.assertEqual(options['extension_k_list'], [21, 31, 41])
         self.assertEqual(options['flanking_k_list'], [81, 101, 121, 141])
         self.assertFalse(options['lighter'])
         self.assertNotIn('debug_first_flanking_consensus', options)
         self.assertFalse(options['no_debug_first_flanking_consensus'])
-        self.assertFalse(options['reduction_end_anchors'])
+        self.assertFalse(options['initial_end_anchors'])
         log = (output / 'log').read_text()
-        self.assertIn('Reduction k list: [61]', log)
+        self.assertIn('Initial assembly k: 61', log)
+        self.assertIn('Start initial assembly', log)
         self.assertIn('Extension k list: [21,31,41]', log)
         self.assertIn('Flanking k list: [81,101,121,141]', log)
         self.assertIn('Enable Minimap2 consensus for first flanking k = 81', log)
@@ -759,7 +786,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_skip_consensus_follows_first_flanking_k(self):
         output = self.assemble('flanking starts at 71', k_list=None, extra=[
-            '--reduction-k-list', '61', '--extension-k-list', '21,31,41', '--flanking-k-list', '71,81,101',
+            '--initial-k-list', '61', '--extension-k-list', '21,31,41', '--flanking-k-list', '71,81,101',
             '--no-debug-first-flanking-consensus'])
         flanking = output / 'intermediate_contigs/flanking'
         graph_dir = output / 'tmp/flanking'
@@ -785,7 +812,7 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_high_flanking_iterative_edges_respect_no_local(self):
         for no_local, skip_first in ((False, False), (False, True), (True, False)):
             with self.subTest(no_local=no_local, skip_first=skip_first):
-                extra = ['--reduction-k-list', '81', '--flanking-k-list', '101,121']
+                extra = ['--initial-k-list', '81', '--flanking-k-list', '101,121']
                 if no_local:
                     extra.append('--no-local')
                 if skip_first:
@@ -803,7 +830,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_continue_rebuilds_legacy_first_flanking_consensus(self):
         output = self.assemble('retired seed consensus', k_list=None, extra=[
-            '--reduction-k-list', '61', '--extension-k-list', '21,31,41', '--flanking-k-list', '81,101'])
+            '--initial-k-list', '61', '--extension-k-list', '21,31,41', '--flanking-k-list', '81,101'])
         log = output / 'log'
         options_path = output / 'options.json'
         checkpoint_path = output / 'checkpoints.native.json'
@@ -843,7 +870,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_continue_overrides_resources_schedule_and_pruning(self):
         output = self.assemble('override saved settings', k_list=None, extra=[
-            '--reduction-k-list', '51', '--extension-k-list', '21,31', '--flanking-k-list', '61,101'])
+            '--initial-k-list', '51', '--extension-k-list', '21,31', '--flanking-k-list', '61,101'])
         log, options = output / 'log', output / 'options.json'
         intermediate = output / 'intermediate_contigs'
         first = intermediate / 'k51.contigs.fa'
@@ -889,16 +916,16 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_continue_shared_k_list_replaces_saved_schedule(self):
         output = self.assemble('override shared k list', k_list=None, extra=[
-            '--reduction-k-list', '61', '--flanking-k-list', '61,81'])
+            '--initial-k-list', '61', '--flanking-k-list', '61,81'])
         self.invoke(['--continue', '-o', output, '--k-list', '51,61,81', '--flanking-k-list', '71,81'])
         options = json.loads((output / 'options.json').read_text())
-        self.assertEqual(options['reduction_k_list'], [51])
+        self.assertEqual(options['initial_k_list'], [51])
         self.assertEqual(options['flanking_k_list'], [71, 81])
         self.assertTrue((output / 'intermediate_contigs/flanking/k81.contigs.fa').exists())
 
     def test_consensus_only_flanking_retains_backbone_and_ignores_stale_read_edges(self):
         output = self.assemble('consensus only flanking', k_list=None, extra=[
-            '--reduction-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,99'])
+            '--initial-k-list', '21,29,39,59', '--flanking-k-list', '21,31,41,61,81,99'])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['flanking_consensus_only'])
         def verify_commands():
@@ -932,7 +959,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_flanking_read_edges_opt_in_and_legacy_resume(self):
         output = self.assemble('flanking read edges', k_list=None, extra=[
-            '--reduction-k-list', '51', '--flanking-k-list', '21,31', '--flanking-read-edges'])
+            '--initial-k-list', '51', '--flanking-k-list', '21,31', '--flanking-read-edges'])
         options_path = output / 'options.json'
         options = json.loads(options_path.read_text())
         self.assertFalse(options.pop('flanking_consensus_only'))
@@ -1161,8 +1188,8 @@ class NativeWorkflowTest(unittest.TestCase):
                                  enumerate(self.merged + [isolated] * 4)))
         output = self.assemble('standalone reduction output', reads=['-r', reads],
                                explicit_merge=False, k_list=None,
-                               extra=['--reduction-k-list', '31,41,51', '--flanking-k-list', '31',
-                                      '--reduction-end-anchors', '--no-anchor-graph-thread',
+                               extra=['--initial-k-list', '31,41,51', '--flanking-k-list', '31',
+                                      '--initial-end-anchors', '--no-anchor-graph-thread',
                                       '--no-local', '--max-tip-len', '0'])
         self.assertFalse((output / 'intermediate_contigs/k41.anchor-threaded.fa').exists())
         self.assertFalse((output / 'intermediate_contigs/k41.anchor-graph-paths.tsv').exists())
@@ -1318,7 +1345,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_end_anchor_flanking_preserves_original_contigs_and_uses_configured_edges(self):
         for consensus_only in (False, True):
-            extra = ['--reduction-k-list', '31,41,51', '--flanking-k-list', '21,31,51,91,131,141',
+            extra = ['--initial-k-list', '31,41,51', '--flanking-k-list', '21,31,51,91,131,141',
                      '--flanking-stitched-anchors']
             if consensus_only:
                 extra += ['--flanking-consensus-only', '--anchor-max-mismatches', '0', '--anchor-graph-thread']
@@ -1379,7 +1406,7 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_flanking_cut_outs_pool_at_penultimate_k_then_use_its_assembly(self):
         for consensus_only in (False, True):
             with self.subTest(consensus_only=consensus_only):
-                extra = ['--reduction-k-list', '51', '--flanking-k-list', '21,31,51,71', '--flanking-end-anchors']
+                extra = ['--initial-k-list', '51', '--flanking-k-list', '21,31,51,71', '--flanking-end-anchors']
                 if not consensus_only:
                     extra.append('--flanking-read-edges')
                 output = self.assemble(f'cut out flanking {consensus_only}', extra=extra, k_list=None)
@@ -1474,7 +1501,7 @@ class NativeWorkflowTest(unittest.TestCase):
         for ks in ('21', '21,31'):
             with self.subTest(ks=ks):
                 output = self.assemble(f'short cut out {ks}', k_list=None, extra=[
-                    '--reduction-k-list', '51', '--flanking-k-list', ks,
+                    '--initial-k-list', '51', '--flanking-k-list', ks,
                     '--flanking-end-anchors', '--no-local', '--flanking-consensus-only'])
                 flanking = output / 'intermediate_contigs/flanking'
                 pooled = flanking / 'k21.last-assembly.contigs.fa'
@@ -1486,15 +1513,15 @@ class NativeWorkflowTest(unittest.TestCase):
                 self.assertEqual([args[args.index('--contig') + 1] for args in graphs], list(map(str, expected)))
                 self.assertTrue(all('--local_contig' not in args for args in graphs))
 
-    def test_reduction_end_anchors_restore_contigs_and_seed_either_flanking_mode(self):
+    def test_initial_end_anchors_restore_contigs_and_seed_either_flanking_mode(self):
         complement = str.maketrans('ACGT', 'TGCA')
         for anchored_flanking in (False, True):
-            extra = ['--reduction-k-list', '21,31,41,51', '--flanking-k-list', '21,31',
-                     '--reduction-end-anchors', '--anchor-graph-thread']
+            extra = ['--initial-k-list', '21,31,41,51', '--flanking-k-list', '21,31',
+                     '--initial-end-anchors', '--anchor-graph-thread']
             if anchored_flanking:
                 extra += ['--flanking-stitched-anchors', '--flanking-consensus-only']
             output = self.assemble('reduction anchors ' + str(anchored_flanking), extra=extra, k_list=None)
-            self.assertTrue(json.loads((output / 'options.json').read_text())['reduction_end_anchors'])
+            self.assertTrue(json.loads((output / 'options.json').read_text())['initial_end_anchors'])
             log = (output / 'log').read_text()
             commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                         if 'command ' in line and '["--core"' in line]
@@ -1600,7 +1627,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_contig_end_mapping_failure_preserves_resume_state(self):
         output = self.assemble('blocked mapping', k_list=None, extra=[
-            '--reduction-k-list', '51', '--flanking-k-list', '21,31'])
+            '--initial-k-list', '51', '--flanking-k-list', '21,31'])
         mapping = output / 'tmp/flanking/k21/flank_mapping'
         sam = mapping / 'reads.sam'
         manifest = mapping / 'mapping.json'
@@ -1625,7 +1652,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_contig_end_reference_sort_is_stable_and_reuses_mapping(self):
         output = self.assemble('sorted ends', k_list=None, extra=[
-            '--reduction-k-list', '21', '--flanking-k-list', '21,31'])
+            '--initial-k-list', '21', '--flanking-k-list', '21,31'])
         source = output / 'intermediate_contigs/flanking/k21.contigs.fa'
         checkpoint = output / 'checkpoints.native.json'
         log = output / 'log'
@@ -1664,9 +1691,9 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_independent_phase_lists_and_different_starting_k(self):
         output = self.assemble('independent phase lists', extra=[
-            '--reduction-k-list', '23,33,53', '--flanking-k-list', '31,41,61,81'])
+            '--initial-k-list', '23,33,53', '--flanking-k-list', '31,41,61,81'])
         options = json.loads((output / 'options.json').read_text())
-        self.assertEqual(options['reduction_k_list'], [23, 33, 53])
+        self.assertEqual(options['initial_k_list'], [23, 33, 53])
         self.assertEqual(options['flanking_k_list'], [31, 41, 61, 81])
         log = (output / 'log').read_text()
         self.assertIn('Reduce edges for k = 23 using k = 33', log)
@@ -1678,7 +1705,7 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_extension_list_pools_once_then_flanks_with_full_contigs(self):
         for consensus_only in (False, True):
             with self.subTest(consensus_only=consensus_only):
-                extra = ['--reduction-k-list', '51', '--extension-k-list', '21,41,61',
+                extra = ['--initial-k-list', '51', '--extension-k-list', '21,41,61',
                          '--flanking-k-list', '31,41,61']
                 if not consensus_only:
                     extra.append('--flanking-read-edges')
@@ -1738,7 +1765,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_initial_flanking_pool_keeps_short_contigs_for_mapping(self):
         output = self.assemble('unfiltered first flanking pool', k_list=None, extra=[
-            '--reduction-k-list', '51', '--extension-k-list', '21,31,41', '--flanking-k-list', '61,81'])
+            '--initial-k-list', '51', '--extension-k-list', '21,31,41', '--flanking-k-list', '61,81'])
         intermediate = output / 'intermediate_contigs'
         sources = [intermediate / 'k51.contigs.fa'] + [intermediate / f'extension/k{k}.contigs.fa' for k in (21, 31, 41)]
         for path, label in ((sources[0], 'reduction'), (sources[-1], 'extension')):
@@ -1776,7 +1803,7 @@ class NativeWorkflowTest(unittest.TestCase):
         output = self.assemble('read-seeded extension', k_list='61,81', keep=False, extra=[
             '--extension-k-list', '21,31', '--flanking-k-list', '31', '--flanking-consensus-only'])
         log = (output / 'log').read_text()
-        self.assertIn('Reduction k list: []', log)
+        self.assertIn('Initial assembly k list: []', log)
         self.assertIn('Count and compact read edges with GGCAT for k = 21', log)
         self.assertIn('Start pooled flanking at k = 31 from extension k = 31', log)
         self.assertTrue((output / 'intermediate_contigs/extension/k31.contigs.fa').exists())
@@ -1788,7 +1815,7 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_flanking_uses_consensus_when_reaching_reduction_k(self):
         for reduction, target, anchored in [('51', 51, False), ('51,71', 61, True)]:
             with self.subTest(reduction=reduction, target=target, anchored=anchored):
-                extra = ['--reduction-k-list', reduction, '--flanking-k-list', f'21,31,{target},81',
+                extra = ['--initial-k-list', reduction, '--flanking-k-list', f'21,31,{target},81',
                          '--flanking-consensus-only']
                 if anchored:
                     extra.append('--flanking-stitched-anchors')
@@ -1843,7 +1870,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_no_local_disables_local_input_at_reduction_k(self):
         output = self.assemble('no local at reduction k', k_list=None, extra=[
-            '--reduction-k-list', '51', '--flanking-k-list', '21,31,51', '--flanking-stitched-anchors',
+            '--initial-k-list', '51', '--flanking-k-list', '21,31,51', '--flanking-stitched-anchors',
             '--flanking-consensus-only', '--no-local'])
         self.assertTrue((output / 'tmp/flanking/k51/51.sdbg_info').exists())
         self.assertFalse((output / 'intermediate_contigs/flanking/k31.local.fa').exists())
@@ -1851,16 +1878,16 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_phase_override_is_independent_of_shared_option_order(self):
         for index, args in enumerate([
-                ['--reduction-k-list', '23,33,53', '--k-list', '21,39,59,79'],
+                ['--initial-k-list', '23,33,53', '--k-list', '21,39,59,79'],
                 ['--k-list', '21,39,59,79', '--flanking-k-list', '31,41,61']]):
             output = self.assemble('phase override order ' + str(index), extra=args, k_list=None)
             options = json.loads((output / 'options.json').read_text())
-            self.assertEqual(options['reduction_k_list'], [23, 33, 53] if index == 0 else [21, 39, 59])
+            self.assertEqual(options['initial_k_list'], [23, 33, 53] if index == 0 else [21, 39, 59])
             self.assertEqual(options['flanking_k_list'], [21, 39, 59, 79] if index == 0 else [31, 41, 61])
 
     def test_reduction_keeps_counted_edges_without_preliminary_graphs(self):
         output = self.assemble('edges-only reduction', extra=[
-            '-t', '1', '--reduction-k-list', '21,31,41,51', '--flanking-consensus-only'])
+            '-t', '1', '--initial-k-list', '21,31,41,51', '--flanking-consensus-only'])
         commands = [json.loads(line[line.index('["--core"'):])
                     for line in (output / 'log').read_text().splitlines()
                     if 'command ' in line and '["--core"' in line]
@@ -2004,7 +2031,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_continue_from_missing_flanking_consensus(self):
         output = self.assemble('resume before flanking consensus', k_list=None, extra=[
-            '--reduction-k-list', '51', '--flanking-k-list', '21,31'])
+            '--initial-k-list', '51', '--flanking-k-list', '21,31'])
         flanking = output / 'intermediate_contigs/flanking'
         contigs = flanking / 'k21.contigs.fa'
         local = flanking / 'k21.local.fa'
@@ -2087,9 +2114,10 @@ class NativeWorkflowTest(unittest.TestCase):
         for options in [['--k-step', '0'], ['--k-list', '21,21'], ['--flash-min-overlap', '0'],
                         ['--flash-min-workers', '0'],
                         ['--merge-index', 'invalid'], ['--merge-dedup', 'invalid'],
-                        ['--merge-sort-memory', '0'], ['--reduction-k-list', '21,61'],
+                        ['--merge-sort-memory', '0'], ['--initial-k-list', '21,61'],
                         ['--flanking-k-list', '21,63'], ['--flanking-k-list', '21,31,31'],
-                        ['--flanking-k-list', '31,21'], ['--reduction-k-list', '22'],
+                        ['--flanking-k-list', '31,21'], ['--initial-k', '22'],
+                        ['--initial-k', '51,61'], ['--initial-k', '257'],
                         ['--flanking-k-list', ',']]:
             result = self.invoke(['-r', self.first, '-o', self.root / ('bad-' + options[0][2:])] + options, check=False)
             self.assertNotEqual(result.returncode, 0)

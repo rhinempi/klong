@@ -2,9 +2,11 @@
 
 Klong is a native short-read assembler built on [MEGAHIT](https://github.com/voutcn/megahit).
 It uses MEGAHIT's succinct de Bruijn graph (SdBG) assembly core and iterative
-edge extraction, with GGCAT for initial read counting and compaction. Klong adds phased reduction, extension, and flanking
-to the native workflow. It maps reads to contig ends to build consensus extensions
-and includes optimizations for edge deduplication, reduction, and graph cleaning.
+edge extraction, with GGCAT for initial read counting and compaction. Klong runs
+initial assembly, extension, and flanking. Each preset uses one k-mer size for
+initial assembly. Custom initial schedules can use multiple sizes with edge
+reduction. Klong maps reads to contig ends to build consensus extensions and
+includes optimizations for edge deduplication and graph cleaning.
 
 [Native workflow and options](docs/native-executable.md) ·
 [Contig-end consensus](docs/contig-end-consensus.md) ·

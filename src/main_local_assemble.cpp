@@ -81,6 +81,11 @@ int main_local(int argc, char **argv) {
   AutoMaxRssRecorder recorder;
   auto opt = ParseLocalAsmOptions(argc, argv);
   omp_set_num_threads(opt.num_threads);
-  RunLocalAssembly(opt);
+  try {
+    RunLocalAssembly(opt);
+  } catch (const std::exception &error) {
+    xerr("Local assembly failed: {s}\n", error.what());
+    return 1;
+  }
   return 0;
 }

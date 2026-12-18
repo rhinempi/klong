@@ -42,12 +42,12 @@ The checkpoint format is shared between the two native binaries.
 
 GGCAT counts and compacts the selected reads in one run per graph k. The
 unitig FASTA and its 16-bit edge weights feed the initial SdBG directly.
-For a multi-k reduction schedule, Klong also packs these weights into edge
-records for the existing reduction code. `--count-backend legacy` selects
+For a multi-k initial assembly schedule, Klong also packs these weights into edge
+records for edge reduction. `--count-backend legacy` selects
 the original counter. Older native runs keep their original backend on
 resume. Changing the backend rebuilds counts and downstream stages while
 reusing the read library. Explicit `--kmin-1pass` keeps the native one-pass
-builder on schedules without a reduction phase. Klong retries an affected
+builder on schedules without a separate initial assembly phase. Klong retries an affected
 count with its legacy counter if GGCAT stalls during bucketing or joins.
 
 The selected raw or Lighter-corrected reads and FLASH exports feed both
@@ -138,22 +138,21 @@ remain completed on `--continue`; use a fresh output directory to rebuild them.
 
 ## Workflow And Resume
 
-The default schedule is reduction at `61`, cut-out extension at `21,31,41`,
-and flanking at `81,101,121,141`. This is equivalent to:
+The default schedule starts with initial assembly at `61`, followed by cut-out
+extension at `21,31,41` and flanking at `81,101,121,141`.
 
 ```sh
 klong -1 R1.fq.gz -2 R2.fq.gz --merge-pairs -o output \
-  --reduction-k-list 61 --extension-k-list 21,31,41 \
+  --initial-k 61 --extension-k-list 21,31,41 \
   --flanking-k-list 81,101,121,141
 ```
 
-Each list must be strictly increasing, with odd values in [15,255]. Adjacent
-reduction steps may be at most 28; flanking steps may be at most 40. Explicit
-reduction lists are not restricted to k<=60. The lists are supplied in ascending
-order; the reduction phase assembles them in descending order. The resulting
-smallest-k assembly seeds the next phase. By default, the first flanking round
-uses Minimap2 consensus with the preceding contigs. In the default schedule,
-k81 uses consensus from the pooled reduction and extension contigs. Extension
+`--initial-k` accepts one odd k-mer size from 15 to 255. Extension and flanking
+lists must use odd values in the same range, in strictly increasing order
+with adjacent steps of at most 40. The initial assembly seeds the next phase.
+By default, the first flanking round uses
+Minimap2 consensus with the preceding contigs. In the default schedule, k81
+uses consensus from the pooled initial assembly and extension contigs. Extension
 and subsequent flanking rounds through k100 still use Minimap2 consensus;
 subsequent rounds above k100 use local de Bruijn graph assembly and iterative
 read edges instead.
@@ -169,25 +168,30 @@ Use `--presets 1`, `--presets 2`, or `--presets 3` to select a k-mer
 schedule. Lighter is off by default in all three presets. Use `--lighter`
 to enable it with any preset.
 
-| Preset | Dataset | Reduction | Extension | Flanking |
+| Preset | Dataset | Initial assembly | Extension | Flanking |
 | --- | --- | --- | --- | --- |
 | 1 | Normal | 51 | 21,31,41 | 61,81,101,121,141 |
 | 2 | Large or complex | 61 | 21,31,41 | 81,101,121,141 |
 | 3 | Reads shorter than 100 nt | 51 | 21,31,41 | 61,75,95 |
 
-Phase-specific lists override the corresponding preset lists in either CLI
+Phase-specific options override the corresponding preset values in either CLI
 order. Numbered presets cannot be combined with legacy shared-list flags.
 Preset 3 is selected explicitly; it does not detect or trim short reads.
 
 The shared-list options `--k-list` and `--k-min/--k-max/--k-step` use entries
-up to k60 for reduction and the full list for flanking.
-A phase-specific list overrides that phase regardless of CLI option order. When
+up to k60 for initial assembly and the full list for flanking.
+A phase-specific option overrides that phase regardless of CLI option order. When
 choosing a custom schedule without a numbered preset or an explicit flanking anchor mode, include
 `--extension-k-list` to run a separate extension phase; omitting it skips extension.
 Explicit phase lists and the new defaults are not shortened based on read length.
-All three lists are saved in `options.json`; continuation restores lists not
-overridden on the command line. A new shared list replaces the saved reduction
-and flanking lists unless a phase-specific list is also passed for that phase.
+Klong saves all three lists in `options.json`. Continuation restores lists
+unless the command line overrides them. A new shared list replaces the saved
+initial assembly and flanking lists unless a phase-specific option is also
+passed for that phase. Klong accepts the legacy `--initial-k-list` and
+`--reduction-k-list` options for existing multi-k commands. These lists accept
+adjacent steps of at most 28. For legacy `--reduction-end-anchors`, use
+`--initial-end-anchors`.
+Klong reads the former option names in saved runs and reuses their checkpoints.
 Older native runs without these fields retain their historical shared-list behavior.
 To resume a native run made with a former named preset, use `--continue`
 with its existing output directory. Klong reads the effective schedule from
@@ -207,19 +211,18 @@ ends, but those mapping windows do not replace the full graph inputs. To
 switch an earlier anchored run to the standard workflow, start in a fresh
 output directory and omit the end-anchor and `--anchor-*` options.
 
-`--extension-k-list` runs the cut-out workflow as a separate phase between
-reduction and flanking. For example:
+`--extension-k-list` runs the cut-out workflow between initial assembly and flanking.
 
 ```sh
 klong -1 R1.fq.gz -2 R2.fq.gz -o extended \
-  --reduction-k-list 51 --extension-k-list 21,31,41 \
+  --initial-k 51 --extension-k-list 21,31,41 \
   --flanking-k-list 31,41,61,81,101,121,141 \
   --flanking-consensus-only --keep-tmp-files
 ```
 
 The extension rounds use separate 290 nt ends for long contigs and whole
-contigs of 580 nt or less. The first flanking k pools the full reduction
-seed and all extension assemblies, including contigs shorter than the first
+contigs of 580 nt or less. The first flanking k pools the full initial assembly
+and all extension assemblies, including contigs shorter than the first
 flanking k. Each subsequent flanking k uses the
 preceding flanking assembly in full. Each transition that uses consensus or
 local assembly runs it on its full source assembly. The k lists can overlap
@@ -234,7 +237,7 @@ contigs for the second-to-last graph:
 
 ```sh
 klong -1 R1.fq.gz -2 R2.fq.gz -o anchored \
-  --reduction-k-list 31,41,51 --flanking-end-anchors \
+  --initial-k-list 31,41,51 --flanking-end-anchors \
   --flanking-consensus-only --keep-tmp-files
 ```
 
@@ -245,7 +248,7 @@ The unsplit long contigs are saved in `kN.cut-out.contigs.fa` alongside
 their source assembly. Each FASTA passed to SdBG has a matching `.info` file.
 
 For the second-to-last flanking graph, Klong pools the full contigs from
-all preceding flanking assemblies and the reduction assembly that seeded
+all preceding flanking assemblies and the initial assembly that seeded
 flanking, if present. The pool, including short contigs, goes into
 `kN.last-assembly.contigs.fa`, where `N` is the second-to-last flanking k.
 When enabled for that k, consensus or local assembly runs on the pool to produce
@@ -286,7 +289,7 @@ strands before the restored FASTA is written in source order.
 Repetitive anchors may be hard to recover intact at low k, so this mode can
 preserve contiguity at the cost of accepting fewer extensions.
 
-Add `--anchor-max-mismatches 0` to stitched flanking or reduction anchors to report approximate
+Add `--anchor-max-mismatches 0` to stitched flanking or initial assembly anchors to report approximate
 matches without changing restoration. Overlapping 12-base seeds find
 candidates on both strands; packed comparisons count substitutions over the
 ungapped overlap. `kN.anchor-matches.tsv` is written next to the restored
@@ -346,19 +349,18 @@ assembly by itself. A FASTA record is emitted only when the graph spells the
 full anchor. Its sequence is spelled from the graph, with any left or right
 flank extended through unique links until a branch, dead end, or edge reuse.
 The FASTA retains synthetic stitches: only the restored contigs with their
-original interiors reinserted are carried forward. In the descending
-reduction phase, threaded paths are diagnostic only and restoration continues
+original interiors reinserted are carried forward. During multi-k initial
+assembly, threaded paths are diagnostic only and restoration continues
 to use the raw unitigs.
 
-`--reduction-end-anchors` independently applies the same restoration to the
-descending reduction pass. Ascending counting/reduction and the largest-k
-assembly are unchanged. Each smaller k's SdBG uses the preceding larger-k
+`--initial-end-anchors` applies the same restoration to the descending part of
+multi-k initial assembly. Each smaller k's SdBG uses the preceding larger-k
 contig anchors and the target k's `reduced_edges`, without consensus or
 iterative read edges. Anchor length is at least 100 nt and covers the maximum
 of both configured k lists. Unitigs with no anchor match stay in the raw graph
 assembly and are not exported or carried into the next round. This flag
 can be used independently of either flanking mode.
-Reduction anchors and raw unitigs are kept under `tmp/kN/assembly_graph/`
+Klong keeps initial assembly anchors and raw unitigs under `tmp/kN/assembly_graph/`
 when using `--keep-tmp-files`.
 
 Through flanking k100, `--flanking-consensus-only` (the default) skips iterative
@@ -422,7 +424,7 @@ consensus and downstream stages; changed mapping parameters invalidate cached
 per-library SAMs. Already completed runs still remain completed on `--continue`;
 use a fresh output directory to rebuild them with the new consensus behavior.
 
-**Reduction and descending assembly.** For a list such as `21,31,41,51`,
+**Multi-k initial assembly.** For a list such as `21,31,41,51`,
 count read edges in ascending order and reduce each smaller k against the next
 larger's read-counted edges. All reductions finish before any SdBG is built.
 Assemble k51 directly from its counted edges. Then build k41 from the k51 main
@@ -432,8 +434,8 @@ the normal `seq2sdbg` contig input, including contig-header multiplicities, and
 standard assembly cleaning. No `merged_edges`, mapping, consensus, or iterative
 read-edge extraction is used during the descent.
 
-Reduction uses bounded block I/O, packed-word operations, and chunk-based workers;
-its Bloom allocation receives the workflow memory budget. Surviving reduced edges
+Edge reduction uses bounded block I/O, packed-word operations, and chunk-based
+workers. Its Bloom allocation receives the workflow memory budget. Surviving reduced edges
 are exactly deduplicated using buffers sized by `--merge-sort-memory`. See
 [Edge Reduction Performance](reduction-performance.md) for parameters and benchmarks.
 Assembly skips unused depth inference, uses thread-private histograms, avoids

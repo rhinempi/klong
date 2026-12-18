@@ -1,9 +1,15 @@
 #include "local_assemble.h"
 
 #include <algorithm>
-#include <cassert>
-#include <iostream>
+#include <array>
+#include <cerrno>
+#include <exception>
+#include <fcntl.h>
+#include <limits>
+#include <stdexcept>
+#include <unistd.h>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <omp.h>
@@ -14,7 +20,6 @@
 
 #include "hash_mapper.h"
 #include "mapping_result_collector.h"
-#include "sequence/io/contig/contig_reader.h"
 #include "sequence/io/contig/contig_writer.h"
 #include "sequence/io/sequence_lib.h"
 #include "utils/histgram.h"
@@ -80,61 +85,48 @@ void LaunchIDBA(const std::deque<Sequence> &reads, const Sequence &contig_end,
   }
 }
 
-std::vector<TInsertSize> EstimateInsertSize(
-    const HashMapper &mapper, const SequenceLibCollection &lib_collection) {
-  std::vector<TInsertSize> insert_sizes(lib_collection.size());
-  for (unsigned lib_id = 0; lib_id < lib_collection.size(); ++lib_id) {
-    auto lib = lib_collection.GetLib(lib_id);
+TInsertSize EstimateInsertSize(const HashMapper &mapper, const SequenceLib &lib,
+                               BinaryReader &reader, SeqPackage &batch) {
+  if (!lib.IsPaired()) return {};
 
-    if (!lib.IsPaired()) {
-      continue;
+  Histgram<int> insert_hist;
+  const size_t sample_size = 1u << 18;
+  const auto lib_offset = reader.position();
+  size_t processed_reads = 0;
+  while (insert_hist.size() < sample_size && processed_reads < lib.seq_count()) {
+    const auto count = std::min(sample_size, lib.seq_count() - processed_reads);
+    if (reader.ReadBatch(&batch, count, std::numeric_limits<size_t>::max()) != count) {
+      throw std::runtime_error("Incomplete paired read library");
     }
-
-    Histgram<int> insert_hist;
-    const size_t min_hist_size_for_estimation = 1u << 18;
-    size_t processed_reads = 0;
-
-    while (insert_hist.size() < min_hist_size_for_estimation &&
-           processed_reads < lib.seq_count()) {
-      size_t start_read_id = processed_reads;
-      processed_reads = std::min(min_hist_size_for_estimation + start_read_id,
-                                 lib.seq_count());
+    processed_reads += count;
 
 #pragma omp parallel for
-      for (size_t i = start_read_id; i < processed_reads; i += 2) {
-        auto seq1 = lib.GetSequenceView(i);
-        auto seq2 = lib.GetSequenceView(i + 1);
-        auto rec1 = mapper.TryMap(seq1);
-        auto rec2 = mapper.TryMap(seq2);
-        if (rec1.valid && rec2.valid) {
-          if (rec1.contig_id == rec2.contig_id && rec1.strand != rec2.strand) {
-            int insert_size;
+    for (size_t i = 0; i < count; i += 2) {
+      auto seq1 = batch.GetSeqView(i);
+      auto seq2 = batch.GetSeqView(i + 1);
+      auto rec1 = mapper.TryMap(seq1);
+      auto rec2 = mapper.TryMap(seq2);
+      if (rec1.valid && rec2.valid && rec1.contig_id == rec2.contig_id &&
+          rec1.strand != rec2.strand) {
+        int insert_size;
+        if (rec1.strand == 0) {
+          insert_size = rec2.contig_to + seq2.length() - rec2.query_to -
+                        (rec1.contig_from - rec1.query_from);
+        } else {
+          insert_size = rec1.contig_to + seq1.length() - rec1.query_to -
+                        (rec2.contig_from - rec2.query_from);
+        }
 
-            if (rec1.strand == 0) {
-              insert_size = rec2.contig_to + seq2.length() - rec2.query_to -
-                            (rec1.contig_from - rec1.query_from);
-            } else {
-              insert_size = rec1.contig_to + seq1.length() - rec1.query_to -
-                            (rec2.contig_from - rec2.query_from);
-            }
-
-            if (insert_size >= (int)seq1.length() &&
-                insert_size >= (int)seq2.length()) {
-              insert_hist.insert(insert_size);
-            }
-          }
+        if (insert_size >= (int)seq1.length() && insert_size >= (int)seq2.length()) {
+          insert_hist.insert(insert_size);
         }
       }
     }
-
-    insert_hist.Trim(0.01);
-    insert_sizes[lib_id] = TInsertSize(insert_hist.mean(), insert_hist.sd());
-
-    xinfo("Lib {}, insert size: {.2} sd: {.2}\n", lib_id,
-          insert_sizes[lib_id].first, insert_sizes[lib_id].second);
   }
 
-  return insert_sizes;
+  reader.Seek(lib_offset);
+  insert_hist.Trim(0.01);
+  return {insert_hist.mean(), insert_hist.sd()};
 }
 
 int32_t LocalRange(const SequenceLib &lib, const TInsertSize &insert_size) {
@@ -152,152 +144,186 @@ int32_t LocalRange(const SequenceLib &lib, const TInsertSize &insert_size) {
   return local_range;
 }
 
-int32_t GetMaxLocalRange(const SequenceLibCollection &lib_collection,
-                         const std::vector<TInsertSize> &insert_sizes) {
-  int32_t max_local_range = 0;
-  for (unsigned lib_id = 0; lib_id < lib_collection.size(); ++lib_id) {
-    auto &lib = lib_collection.GetLib(lib_id);
-    max_local_range =
-        std::max(max_local_range, LocalRange(lib, insert_sizes[lib_id]));
-  }
-  return max_local_range;
-}
+void MapReadBatch(const HashMapper &mapper, const SeqPackage &batch,
+                  const std::vector<uint64_t> &offsets, size_t first_read,
+                  bool paired, int32_t local_range, MappingResultCollector &collector,
+                  size_t &num_mapped, size_t &num_added) {
+  size_t mapped = 0, added = 0;
+  const size_t stride = paired ? 2 : 1;
+#pragma omp parallel for reduction(+ : mapped, added)
+  for (size_t i = 0; i < batch.seq_count(); i += stride) {
+    auto seq1 = batch.GetSeqView(i);
+    auto rec1 = mapper.TryMap(seq1);
+    rec1.query_id = first_read + i;
 
-void MapToContigs(const HashMapper &mapper,
-                  const SequenceLibCollection &lib_collection,
-                  const std::vector<TInsertSize> &insert_sizes,
-                  MappingResultCollector *collector) {
-  for (unsigned lib_id = 0; lib_id < lib_collection.size(); ++lib_id) {
-    auto &lib = lib_collection.GetLib(lib_id);
-    int32_t local_range = LocalRange(lib, insert_sizes[lib_id]);
-    bool is_paired = lib.IsPaired();
-
-    size_t num_added = 0, num_mapped = 0;
-
-    if (is_paired) {
-#pragma omp parallel for reduction(+ : num_added, num_mapped)
-      for (size_t i = 0; i < lib.seq_count(); i += 2) {
-        auto seq1 = lib.GetSequenceView(i);
-        auto seq2 = lib.GetSequenceView(i + 1);
-        auto rec1 = mapper.TryMap(seq1);
-        auto rec2 = mapper.TryMap(seq2);
-
-        if (rec1.valid) {
-          ++num_mapped;
-          auto contig_len = mapper.refseq().GetSeqView(rec1.contig_id).length();
-          num_added += collector->AddSingle(rec1, contig_len, seq1.length(),
-                                            local_range);
-          num_added += collector->AddMate(rec1, rec2, contig_len, seq2.id(),
-                                          local_range);
-        }
-
-        if (rec2.valid) {
-          ++num_mapped;
-          auto contig_len = mapper.refseq().GetSeqView(rec2.contig_id).length();
-          num_added += collector->AddSingle(rec2, contig_len, seq2.length(),
-                                            local_range);
-          num_added += collector->AddMate(rec2, rec1, contig_len, seq1.id(),
-                                          local_range);
-        }
-      }
-    } else {
-#pragma omp parallel for reduction(+ : num_added, num_mapped)
-      for (size_t i = 0; i < lib.seq_count(); ++i) {
-        auto seq = lib.GetSequenceView(i);
-        auto rec = mapper.TryMap(seq);
-
-        if (rec.valid) {
-          ++num_mapped;
-          num_added += collector->AddSingle(
-              rec, mapper.refseq().GetSeqView(rec.contig_id).length(),
-              seq.length(), local_range);
-        }
-      }
+    MappingRecord rec2{};
+    unsigned len2 = 0;
+    if (paired) {
+      auto seq2 = batch.GetSeqView(i + 1);
+      rec2 = mapper.TryMap(seq2);
+      rec2.query_id = first_read + i + 1;
+      len2 = seq2.length();
     }
 
-    xinfo(
-        "Lib {}: total {} reads, aligned {}, added {} reads to local "
-        "assembly\n",
-        lib_id, lib.seq_count(), num_mapped, num_added);
+    if (rec1.valid) {
+      ++mapped;
+      auto contig_len = mapper.refseq().GetSeqView(rec1.contig_id).length();
+      added += collector.AddSingle(rec1, contig_len, seq1.length(),
+                                   local_range, offsets[i]);
+      if (paired) {
+        added += collector.AddMate(rec1, rec2, contig_len, rec2.query_id,
+                                   local_range, offsets[i + 1]);
+      }
+    }
+    if (rec2.valid) {
+      ++mapped;
+      auto contig_len = mapper.refseq().GetSeqView(rec2.contig_id).length();
+      added += collector.AddSingle(rec2, contig_len, len2, local_range, offsets[i + 1]);
+      added += collector.AddMate(rec2, rec1, contig_len, rec1.query_id,
+                                 local_range, offsets[i]);
+    }
   }
+  num_mapped += mapped;
+  num_added += added;
 }
 
-void AssembleAndOutput(const HashMapper &mapper, const SeqPackage &read_pkg,
-                       MappingResultCollector &result_collector,
-                       const std::string &output_file,
-                       const int32_t local_range,
-                       const LocalAsmOption &opt) {
-  const size_t min_num_reads = read_pkg.max_length() > 0 ?
-      local_range / read_pkg.max_length(): 1;
+class PackedReads {
+ public:
+  explicit PackedReads(const std::string &path) : fd_(open(path.c_str(), O_RDONLY)) {
+    if (fd_ == -1) throw std::runtime_error("Cannot open " + path);
+  }
+
+  ~PackedReads() { close(fd_); }
+  PackedReads(const PackedReads &) = delete;
+  PackedReads &operator=(const PackedReads &) = delete;
+
+  void Get(uint64_t offset, Sequence &sequence) const {
+    // One positional read covers the usual short-read and FLASH lengths.
+    std::array<uint32_t, 24> buffer;
+    auto bytes = Read(buffer.data(), sizeof(buffer), offset);
+    if (bytes < sizeof(uint32_t)) throw std::runtime_error("Cannot fetch packed read length");
+    const auto length = buffer[0];
+    const auto words = DivCeiling(length, SeqPackage::kBasesPerWord);
+    const auto encoded_bytes = words * sizeof(uint32_t);
+    const auto *bases = buffer.data() + 1;
+    std::vector<uint32_t> long_read;
+    if (bytes - sizeof(uint32_t) < encoded_bytes) {
+      long_read.resize(words);
+      if (Read(long_read.data(), encoded_bytes, offset + sizeof(uint32_t)) != encoded_bytes) {
+        throw std::runtime_error("Cannot fetch packed read bases");
+      }
+      bases = long_read.data();
+    }
+
+    // BinaryReader represents an empty record as a single A.
+    sequence.resize(std::max(length, 1u));
+    if (length == 0) sequence[0] = 0;
+    for (uint32_t i = 0; i < length; ++i) {
+      const auto shift = 2 * (SeqPackage::kBasesPerWord - 1 - i % SeqPackage::kBasesPerWord);
+      sequence[i] = (bases[i / SeqPackage::kBasesPerWord] >> shift) & 3u;
+    }
+  }
+
+ private:
+  size_t Read(void *output, size_t bytes, uint64_t offset) const {
+    auto *buffer = static_cast<char *>(output);
+    size_t read = 0;
+    while (read < bytes) {
+      const auto result = pread(fd_, buffer + read, bytes - read, offset + read);
+      if (result < 0 && errno == EINTR) continue;
+      if (result < 0) throw std::runtime_error("Cannot fetch packed read");
+      if (result == 0) break;
+      read += result;
+    }
+    return read;
+  }
+
+  int fd_;
+};
+
+void AssembleAndOutput(const HashMapper &mapper, const PackedReads &packed_reads,
+                       MappingResultCollector &collector, int32_t local_range,
+                       unsigned max_read_length, const LocalAsmOption &opt) {
+  const size_t min_num_reads = max_read_length > 0 ? local_range / max_read_length : 1;
   xinfo("Minimum number of reads to do local assembly: {}\n", min_num_reads);
 
   Sequence seq, contig_end;
   ContigGraph contig_graph;
-  std::deque<Sequence> reads;
-  std::deque<Sequence> out_contigs;
+  std::deque<Sequence> reads, out_contigs;
   std::deque<ContigInfo> out_contig_infos;
+  ContigWriter writer(opt.output_file);
 
-  ContigWriter local_contig_writer(output_file);
+  struct EndWork {
+    size_t end;
+    MappingResultCollector::EndCandidates candidates;
+  };
+  // Keep the worker pool busy across partition boundaries. Stop filling the
+  // batch before the next partition once either scheduling limit is reached.
+  constexpr size_t partitions_per_batch = 16;
+  constexpr size_t candidate_bytes_per_batch = 32u << 20;
+  std::vector<EndWork> work;
+  for (size_t partition = 0; partition < collector.partition_count();) {
+    work.clear();
+    size_t candidate_bytes = 0;
+    const auto last_partition =
+        std::min(partition + partitions_per_batch, collector.partition_count());
+    while (partition < last_partition && candidate_bytes < candidate_bytes_per_batch) {
+      auto ends = collector.TakePartition(partition, min_num_reads);
+      const auto first_end = partition * MappingResultCollector::kContigsPerPartition * 2;
+      for (size_t i = 0; i < ends.size(); ++i) {
+        if (ends[i].empty()) continue;
+        candidate_bytes += ends[i].capacity() * sizeof(MappingResultCollector::Candidate);
+        work.push_back({first_end + i, std::move(ends[i])});
+      }
+      ++partition;
+    }
+    if (work.empty()) continue;
 
+    std::exception_ptr failure;
 #pragma omp parallel for private(contig_graph, seq, contig_end, reads, \
-                                 out_contigs, out_contig_infos)        \
-    schedule(dynamic)
-  for (uint64_t cid = 0; cid < mapper.refseq().seq_count(); ++cid) {
-    auto contig_view = mapper.refseq().GetSeqView(cid);
-    int cl = contig_view.length();
+                                 out_contigs, out_contig_infos) schedule(dynamic, 4)
+    for (size_t i = 0; i < work.size(); ++i) {
+      auto &candidates = work[i].candidates;
+      const auto cid = work[i].end / 2;
+      const auto strand = work[i].end % 2;
+      auto contig_view = mapper.refseq().GetSeqView(cid);
+      const int length = contig_view.length();
 
-    for (uint8_t strand = 0; strand < 2; ++strand) {
-      auto &mapping_rslts = result_collector.GetMappingResults(cid, strand);
-      if (mapping_rslts.size() <= min_num_reads) {
+      std::sort(candidates.begin(), candidates.end(),
+                [](const MappingResultCollector::Candidate &a,
+                   const MappingResultCollector::Candidate &b) { return a.rank < b.rank; });
+      reads.clear();
+      try {
+        for (const auto &candidate : candidates) {
+          packed_reads.Get(candidate.read_offset, seq);
+          reads.push_back(seq);
+        }
+      } catch (...) {
+#pragma omp critical(local_assembly_read_error)
+        {
+          if (!failure) failure = std::current_exception();
+        }
         continue;
       }
 
-      // collect local reads, convert them into Sequence
-      reads.clear();
-      uint64_t last_mapping_pos = -1;
-      int pos_count = 0;
-
-      for (const auto &encoded_rslt : mapping_rslts) {
-        uint64_t pos = MappingResultCollector::GetContigAbsPos(encoded_rslt);
-        pos_count = pos == last_mapping_pos ? pos_count + 1 : 1;
-        last_mapping_pos = pos;
-
-        if (pos_count <= 3) {
-          seq.clear();
-          auto read_view = read_pkg.GetSeqView(
-              MappingResultCollector::GetReadId(encoded_rslt));
-
-          for (unsigned ri = 0, rsz = read_view.length(); ri < rsz; ++ri) {
-            seq.Append(read_view.base_at(ri));
-          }
-          reads.push_back(seq);
-        }
-      }
-
       contig_end.clear();
-
-      if (strand == 0) {
-        for (int j = 0, e = std::min(local_range, cl); j < e; ++j) {
-          contig_end.Append(contig_view.base_at(j));
-        }
-      } else {
-        for (int j = std::max(0, cl - local_range); j < cl; ++j) {
-          contig_end.Append(contig_view.base_at(j));
-        }
+      const int start = strand == 0 ? 0 : std::max(0, length - local_range);
+      const int end = strand == 0 ? std::min(local_range, length) : length;
+      for (int j = start; j < end; ++j) {
+        contig_end.Append(contig_view.base_at(j));
       }
 
-      out_contigs.clear();
       LaunchIDBA(reads, contig_end, out_contigs, out_contig_infos, opt.kmin,
                  opt.kmax, opt.step, contig_graph);
 
-      for (uint64_t j = 0; j < out_contigs.size(); ++j) {
+      for (size_t j = 0; j < out_contigs.size(); ++j) {
         if (out_contigs[j].size() > opt.min_contig_len &&
             out_contigs[j].size() > opt.kmax) {
-          auto str = out_contigs[j].str();
-          local_contig_writer.WriteLocalContig(str, cid, strand, j);
+          writer.WriteLocalContig(out_contigs[j].str(), cid, strand, j);
         }
       }
     }
+    if (failure) std::rethrow_exception(failure);
   }
 }
 
@@ -305,7 +331,6 @@ void AssembleAndOutput(const HashMapper &mapper, const SeqPackage &read_pkg,
 
 void RunLocalAssembly(const LocalAsmOption &opt) {
   SimpleTimer timer;
-  timer.reset();
   timer.start();
   HashMapper mapper;
   mapper.LoadAndBuild(opt.contig_file, opt.min_contig_len, opt.seed_kmer,
@@ -314,34 +339,63 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
   timer.stop();
   xinfo("Hash mapper construction time elapsed: {}\n", timer.elapsed());
 
-  timer.reset();
-  timer.start();
-  SequenceLibCollection lib_collection;
-  SeqPackage read_pkg;
-  lib_collection.SetPath(opt.lib_file_prefix);
-  lib_collection.Read(&read_pkg);
-  timer.stop();
-  xinfo("Read lib time elapsed: {}\n", timer.elapsed());
+  SequenceLibCollection libraries(opt.lib_file_prefix);
+  libraries.ReadMetadata();
+  MappingResultCollector collector(mapper.refseq().seq_count(), opt.output_file);
+  const auto reads_path = opt.lib_file_prefix + ".bin";
+  unsigned max_read_length = 0;
+  int32_t max_local_range = 0;
+  {
+    BinaryReader reader(reads_path);
+    SeqPackage batch;
+    std::vector<uint64_t> offsets;
+    size_t first_read = 0;
+    const size_t max_batch_reads = 1u << 20;
+    const size_t max_batch_bases = 1u << 27;
+
+    timer.reset();
+    timer.start();
+    for (size_t lib_id = 0; lib_id < libraries.size(); ++lib_id) {
+      const auto &lib = libraries.GetLib(lib_id);
+      const auto insert_size = EstimateInsertSize(mapper, lib, reader, batch);
+      if (lib.IsPaired()) {
+        xinfo("Lib {}, insert size: {.2} sd: {.2}\n",
+              lib_id, insert_size.first, insert_size.second);
+      }
+      const auto local_range = LocalRange(lib, insert_size);
+      max_local_range = std::max(max_local_range, local_range);
+
+      size_t processed = 0;
+      size_t mapped = 0, added = 0;
+      while (processed < lib.seq_count()) {
+        const auto limit = std::min(max_batch_reads, lib.seq_count() - processed);
+        const auto count = reader.ReadBatch(&batch, limit, max_batch_bases, &offsets);
+        if (count == 0 || (lib.IsPaired() && count % 2 != 0)) {
+          throw std::runtime_error("Incomplete packed read library");
+        }
+        max_read_length = std::max(max_read_length, batch.max_length());
+        MapReadBatch(mapper, batch, offsets, first_read, lib.IsPaired(),
+                     local_range, collector, mapped, added);
+        collector.SpillFullPartitions();
+        processed += count;
+        first_read += count;
+      }
+      xinfo("Lib {}: total {} reads, aligned {}, added {} reads to local assembly\n",
+            lib_id, lib.seq_count(), mapped, added);
+    }
+    if (reader.ReadBatch(&batch, 1, 1) != 0) {
+      throw std::runtime_error("Extra records in packed read library");
+    }
+    timer.stop();
+    xinfo("Read streaming and mapping time elapsed: {} ({} candidate spills)\n",
+          timer.elapsed(), collector.spills());
+  }
 
   timer.reset();
   timer.start();
-  auto insert_sizes = EstimateInsertSize(mapper, lib_collection);
-  timer.stop();
-  xinfo("Insert size estimation time elapsed: {}\n", timer.elapsed());
-
-  timer.reset();
-  timer.start();
-
-  MappingResultCollector collector(mapper.refseq().seq_count());
-  MapToContigs(mapper, lib_collection, insert_sizes, &collector);
-  timer.stop();
-  xinfo("Mapping time elapsed: {}\n", timer.elapsed());
-
-  timer.reset();
-  timer.start();
-  int32_t max_local_range = GetMaxLocalRange(lib_collection, insert_sizes);
-  AssembleAndOutput(mapper, read_pkg, collector, opt.output_file,
-                    max_local_range, opt);
+  const PackedReads packed_reads(reads_path);
+  AssembleAndOutput(mapper, packed_reads, collector, max_local_range,
+                    max_read_length, opt);
   timer.stop();
   xinfo("Local assembly time elapsed: {}\n", timer.elapsed());
 }

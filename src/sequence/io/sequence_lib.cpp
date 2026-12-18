@@ -229,26 +229,43 @@ void SequenceLibCollection::Build(const std::string &lib_file,
   lib_info_file.close();
 }
 
-void SequenceLibCollection::Read(SeqPackage *pkg, bool reverse_seq) {
+std::pair<int64_t, int64_t> SequenceLibCollection::ReadMetadata(SeqPackage *pkg) {
   std::ifstream lib_info_file(path_ + ".lib_info");
   int64_t total_bases, num_reads;
   bool is_paired;
   std::string metadata;
 
-  lib_info_file >> total_bases >> num_reads;
+  if (!(lib_info_file >> total_bases >> num_reads) || total_bases < 0 ||
+      num_reads < 0) {
+    throw std::runtime_error("Invalid read library metadata: " + path_);
+  }
   std::getline(lib_info_file, metadata);  // eliminate the "\n"
 
+  libs_.clear();
+  int64_t previous_end = 0;
   while (std::getline(lib_info_file, metadata)) {
     int64_t start, end;
     int max_read_len;
-    lib_info_file >> start >> end >> max_read_len >> is_paired;
+    if (!(lib_info_file >> start >> end >> max_read_len >> is_paired) ||
+        start != previous_end || end < start || max_read_len < 0 ||
+        (is_paired && (end - start) % 2 != 0)) {
+      throw std::runtime_error("Invalid read library range: " + path_);
+    }
     libs_.emplace_back(pkg, start, end, max_read_len, is_paired, metadata);
+    previous_end = end;
     std::getline(lib_info_file, metadata);  // eliminate the "\n"
   }
+  if (previous_end != num_reads) {
+    throw std::runtime_error("Invalid read library total: " + path_);
+  }
+  return {total_bases, num_reads};
+}
 
+void SequenceLibCollection::Read(SeqPackage *pkg, bool reverse_seq) {
+  const auto size = ReadMetadata(pkg);
   pkg->Clear();
-  pkg->ReserveSequences(num_reads);
-  pkg->ReserveBases(total_bases);
+  pkg->ReserveSequences(size.second);
+  pkg->ReserveBases(size.first);
   BinaryReader reader(path_ + ".bin");
 
   xinfo("Before reading, sizeof seq_package: {}\n", pkg->size_in_byte());

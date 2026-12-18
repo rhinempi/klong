@@ -1,10 +1,9 @@
 # Contig-End FM Index
 
-Native reduction now builds descending SdBGs directly from contigs and reduced
-edges; it does not run an edge merge or use an overlap index. The native
-`--merge-index` setting remains accepted for compatibility. The implementation
-and historical benchmarks below apply to the standalone core's optional
-short-contig overlap mode.
+Multi-k initial assembly builds descending SdBGs directly from contigs and
+reduced edges. Klong accepts `--merge-index` for compatibility. The
+implementation and historical benchmarks below apply to the standalone core's
+optional short-contig overlap mode.
 
 The merge stage supports two interchangeable exact-overlap dictionaries:
 

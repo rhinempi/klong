@@ -2,7 +2,7 @@
 
 Klong retains the MEGAHIT SdBG core and builds on its k-mer counting,
 iterative edge extraction, and graph utilities. The project name and the
-native reduction, extension, and flanking workflow belong in the Klong
+native initial assembly, extension, and flanking workflow belong in the Klong
 documentation. Preserve MEGAHIT citations, copyright notices, and third-party
 licenses through the migration.
 
