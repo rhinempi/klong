@@ -169,6 +169,8 @@ int main_seq2sdbg(int argc, char **argv) {
   desc.AddOption("num_cpu_threads", "t", opt.n_threads,
                  "number of CPU threads. At least 2.");
   desc.AddOption("contig", "", opt.contig, "contigs from previous k");
+  desc.AddOption("contig-weights", "", opt.contig_weights,
+                 "one native uint16 per (k+1)-mer window in --contig FASTA order");
   desc.AddOption("bubble", "", opt.bubble_seq,
                  "bubble sequence from previous k");
   desc.AddOption("addi_contig", "", opt.addi_contig,
@@ -197,6 +199,10 @@ int main_seq2sdbg(int argc, char **argv) {
     if (opt.input_prefix.empty() && opt.contig.empty() &&
         opt.addi_contig.empty() && opt.local_contig.empty()) {
       throw std::logic_error("No input files!");
+    }
+
+    if (!opt.contig_weights.empty() && opt.contig.empty()) {
+      throw std::logic_error("--contig-weights requires --contig");
     }
 
     if (opt.need_mercy && (opt.input_prefix.empty() || !opt.mercy_edge_prefix.empty())) {

@@ -1,6 +1,8 @@
 #include "platform.h"
 
 #include <algorithm>
+#include <chrono>
+#include <condition_variable>
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
@@ -11,11 +13,13 @@
 #include <iostream>
 #include <limits.h>
 #include <memory>
+#include <mutex>
 #include <signal.h>
 #include <sstream>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <bzlib.h>
 #include <zlib.h>
@@ -30,6 +34,28 @@ void signal_handler(int signal) {
 }
 std::string failure(const std::string &operation, const std::string &path) {
   return operation + " " + path + ": " + std::strerror(errno);
+}
+struct ChildActivity {
+  uint64_t ticks = 0, bytes = 0;
+};
+bool child_activity(pid_t pid, ChildActivity &activity) {
+  const auto proc = "/proc/" + std::to_string(pid);
+  std::ifstream stat(proc + "/stat");
+  std::string line, ignored;
+  if (!std::getline(stat, line)) return false;
+  const auto end = line.rfind(')');
+  if (end == std::string::npos) return false;
+  std::istringstream fields(line.substr(end + 1));
+  for (int field = 3; field < 14; ++field) fields >> ignored;
+  uint64_t user, system;
+  if (!(fields >> user >> system)) return false;
+  activity.ticks = user + system;
+  std::ifstream io(proc + "/io");
+  uint64_t value;
+  activity.bytes = 0;
+  while (io >> ignored >> value)
+    if (ignored == "rchar:" || ignored == "wchar:") activity.bytes += value;
+  return true;
 }
 int wait_child(pid_t pid) {
   int status;
@@ -200,7 +226,8 @@ void install_signals() {
   signal(SIGINT, signal_handler); signal(SIGTERM, signal_handler); signal(SIGPIPE, SIG_IGN);
 }
 void run(const std::string &executable, const std::vector<std::string> &arguments,
-         const std::function<void(const std::string &)> &stderr_line, const std::string &stdout_path) {
+         const std::function<void(const std::string &)> &stderr_line, const std::string &stdout_path,
+         bool watch_idle) {
   if (interrupted) throw Error("Interrupted");
   int pipes[2];
   if (pipe(pipes)) throw Error("Cannot create subprocess pipe");
@@ -227,19 +254,62 @@ void run(const std::string &executable, const std::vector<std::string> &argument
   setpgid(pid, pid); active_child = pid; close(pipes[1]);
   if (interrupted) kill(-pid, SIGTERM);
   FILE *stream = fdopen(pipes[0], "r");
+  char *line = nullptr;
+  size_t capacity = 0;
+  std::thread watchdog;
+  std::mutex watch_mutex;
+  std::condition_variable watch_cv;
+  bool stop_watch = false, stalled = false;
+  auto finish_watch = [&]() {
+    if (!watchdog.joinable()) return;
+    {
+      std::lock_guard<std::mutex> lock(watch_mutex);
+      stop_watch = true;
+    }
+    watch_cv.notify_one();
+    watchdog.join();
+  };
   try {
-    if (!stream) throw Error("Cannot read subprocess output");
-    char *line = nullptr; size_t capacity = 0; ssize_t length;
+    if (!stream) { close(pipes[0]); throw Error("Cannot read subprocess output"); }
+    if (watch_idle) {
+      // GGCAT can block in its worker scheduler without returning an error.
+      watchdog = std::thread([&, pid]() {
+        ChildActivity last, now;
+        if (!child_activity(pid, last)) return;
+        auto last_progress = std::chrono::steady_clock::now();
+        const uint64_t active_ticks = std::max(1L, sysconf(_SC_CLK_TCK) / 10);
+        std::unique_lock<std::mutex> lock(watch_mutex);
+        while (!watch_cv.wait_for(lock, std::chrono::seconds(2), [&]() { return stop_watch; })) {
+          if (!child_activity(pid, now)) return;
+          const auto time = std::chrono::steady_clock::now();
+          // Ignore the helper's small periodic statistics updates.
+          if (now.ticks >= last.ticks + active_ticks || now.bytes >= last.bytes + 65536) {
+            last = now;
+            last_progress = time;
+          } else if (time - last_progress >= std::chrono::seconds(20)) {
+            stalled = true;
+            kill(-pid, SIGKILL);
+            return;
+          }
+        }
+      });
+    }
+    ssize_t length;
     while ((length = getline(&line, &capacity, stream)) >= 0) {
       while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) --length;
       stderr_line(std::string(line, length));
     }
-    free(line); fclose(stream); stream = nullptr;
+    free(line); line = nullptr; fclose(stream); stream = nullptr;
+    finish_watch();
     int result = wait_child(pid); active_child = -1;
-    if (result != 0 || interrupted) throw Error("Subcommand failed (exit " + std::to_string(result) + "): " +
-                                               (arguments.empty() ? executable : arguments[0]));
+    if (interrupted) throw Error("Interrupted");
+    if (stalled) throw SubcommandError("Subcommand made no CPU or I/O progress: " + executable, 75);
+    if (result != 0) throw SubcommandError("Subcommand failed (exit " + std::to_string(result) + "): " +
+                                          (arguments.empty() ? executable : arguments[0]), result);
   } catch (...) {
+    finish_watch();
     if (active_child == pid) { kill(-pid, SIGTERM); wait_child(pid); active_child = -1; }
+    free(line);
     if (stream) fclose(stream);
     throw;
   }

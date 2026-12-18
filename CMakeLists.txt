@@ -12,6 +12,7 @@ option(COVERAGE "Generate coverage report" OFF)
 option(STATIC_BUILD "Build static executation" OFF)
 option(SANITIZER "Enable sanitizers" OFF)
 option(TSAN "Enable thread sanitizers" OFF)
+option(BUNDLED_GGCAT "Build the default GGCAT counting helper" ON)
 option(BUNDLED_PIGZ "Build and embed optional parallel gzip compressor" ON)
 
 include_directories(src)
@@ -145,9 +146,39 @@ add_custom_command(
                 ${CMAKE_CURRENT_BINARY_DIR}/CMakeCache.txt
         VERBATIM)
 
+if(BUNDLED_GGCAT)
+    find_program(KLONG_CARGO cargo HINTS "$ENV{HOME}/.cargo/bin")
+    find_program(KLONG_PATCH patch)
+    if(NOT KLONG_CARGO OR NOT KLONG_PATCH)
+        message(FATAL_ERROR "GGCAT requires Rust/Cargo and patch. Use -DBUNDLED_GGCAT=OFF for a legacy-only build.")
+    endif()
+    set(GGCAT_VENDOR "${CMAKE_CURRENT_SOURCE_DIR}/src/vendor/ggcat")
+    set(GGCAT_OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/klong-ggcat${CMAKE_EXECUTABLE_SUFFIX}")
+    add_custom_command(
+        OUTPUT "${GGCAT_OUTPUT}"
+        COMMAND "${CMAKE_COMMAND}" "-DGGCAT_BUILD=${CMAKE_CURRENT_BINARY_DIR}/ggcat"
+                "-DGGCAT_ARCHIVE=${GGCAT_VENDOR}/ggcat-2.2.0.tar.gz"
+                "-DGGCAT_PATCH=${GGCAT_VENDOR}/edge-weights.patch"
+                "-DGGCAT_OUTPUT=${GGCAT_OUTPUT}" "-DCARGO=${KLONG_CARGO}"
+                "-DPATCH=${KLONG_PATCH}" "-DEXE_SUFFIX=${CMAKE_EXECUTABLE_SUFFIX}"
+                -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_ggcat.cmake"
+        DEPENDS "${GGCAT_VENDOR}/ggcat-2.2.0.tar.gz" "${GGCAT_VENDOR}/edge-weights.patch"
+                "${CMAKE_CURRENT_SOURCE_DIR}/cmake/build_ggcat.cmake"
+        VERBATIM)
+    add_custom_target(klong_ggcat ALL DEPENDS "${GGCAT_OUTPUT}")
+    set(GGCAT_EMBED "${CMAKE_CURRENT_BINARY_DIR}/embedded_ggcat.cpp")
+    configure_file("${CMAKE_CURRENT_SOURCE_DIR}/cmake/embedded_ggcat.cpp.in" "${GGCAT_EMBED}" @ONLY)
+    set_property(SOURCE "${GGCAT_EMBED}" APPEND PROPERTY OBJECT_DEPENDS "${GGCAT_OUTPUT}")
+endif()
+
 add_executable(megahit src/native/entry.cpp src/native/platform.cpp src/native/workflow.cpp
         src/native/end_anchors.cpp
-        ${CMAKE_CURRENT_BINARY_DIR}/native_pigz.cpp $<TARGET_OBJECTS:megahit_objects>)
+        ${CMAKE_CURRENT_BINARY_DIR}/native_pigz.cpp ${GGCAT_EMBED} $<TARGET_OBJECTS:megahit_objects>)
+if(BUNDLED_GGCAT)
+    add_dependencies(megahit klong_ggcat)
+else()
+    target_compile_definitions(megahit PRIVATE KLONG_LEGACY_COUNTER_DEFAULT)
+endif()
 target_include_directories(megahit PRIVATE ${ZLIB_INCLUDE_DIRS} ${BZIP2_INCLUDE_DIR})
 target_compile_definitions(megahit PRIVATE MEGAHIT_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/test_data")
 target_link_libraries(megahit ${ZLIB_LIBRARIES} ${BZIP2_LIBRARIES} flash lighter minimap2 libsais edlib)

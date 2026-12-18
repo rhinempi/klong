@@ -113,7 +113,8 @@ class NativeWorkflowTest(unittest.TestCase):
                     if 'command ' in line and '["--core"' in line]
         stages = [args[1] for args in commands]
         self.assertLess(stages.index('flash'), stages.index('buildlib'))
-        self.assertLess(stages.index('buildlib'), stages.index('count'))
+        self.assertLess(stages.index('buildlib'), stages.index('pack-unitig-edges'))
+        self.assertEqual(options['count_backend'], 'ggcat')
         consensus = [args for args in commands if args[1] == 'endconsensus']
         self.assertTrue(consensus)
         self.assertTrue(all(args[args.index('-t') + 1] == str(options['num_cpu_threads']) for args in consensus))
@@ -1379,9 +1380,9 @@ class NativeWorkflowTest(unittest.TestCase):
             commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                         if 'command ' in line and '["--core"' in line]
             graphs = [args for args in commands if args[1] == 'seq2sdbg']
-            self.assertNotIn('--contig', graphs[0])
-            self.assertEqual(graphs[0][graphs[0].index('--input_prefix') + 1],
-                             str(output / 'tmp/k51/read_count/51'))
+            self.assertNotIn('--input_prefix', graphs[0])
+            self.assertEqual(graphs[0][graphs[0].index('--contig-weights') + 1],
+                             str(output / 'tmp/k51/read_count/51.read-unitigs.fa.weights'))
             previous = list(fasta(output / 'intermediate_contigs/k51.contigs.fa').values())
             for args, k, source_k in zip(graphs[1:4], (41, 31, 21), (51, 41, 31)):
                 self.assertEqual(args[args.index('--input_prefix') + 1], str(output / f'tmp/k{k}/reduced_edges/{k}'))
@@ -1545,7 +1546,8 @@ class NativeWorkflowTest(unittest.TestCase):
                 self.assertIn('Start pooled flanking at k = 31 from extension k = 61', log)
                 commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                             if 'command ' in line and '["--core"' in line]
-                graphs = [args for args in commands if args[1] == 'seq2sdbg' and '--contig' in args]
+                graphs = [args for args in commands if args[1] == 'seq2sdbg' and '--contig' in args
+                          and '--contig-weights' not in args]
                 backbones = [intermediate / 'k51.end-contigs.fa', extension / 'k21.end-contigs.fa',
                              extension / 'k41.end-contigs.fa', pooled, flanking / 'k31.contigs.fa',
                              flanking / 'k41.contigs.fa']
@@ -1619,7 +1621,7 @@ class NativeWorkflowTest(unittest.TestCase):
             '--extension-k-list', '21,31', '--flanking-k-list', '31', '--flanking-consensus-only'])
         log = (output / 'log').read_text()
         self.assertIn('Reduction k list: []', log)
-        self.assertIn('Extract read-counted (k+1)-mers for k = 21', log)
+        self.assertIn('Count and compact read edges with GGCAT for k = 21', log)
         self.assertIn('Start pooled flanking at k = 31 from extension k = 31', log)
         self.assertTrue((output / 'intermediate_contigs/extension/k31.contigs.fa').exists())
         self.assertTrue((output / 'intermediate_contigs/flanking/k31.contigs.fa').exists())
@@ -1722,16 +1724,18 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertNotIn('--read_counted_shards', args)
         self.assertLess(commands.index(reductions[-1]), commands.index(graphs[0]))
         for args, k, source in zip(graphs[:4], (51, 41, 31, 21), (0, 51, 41, 31)):
-            edges = 'read_count' if source == 0 else 'reduced_edges'
-            self.assertEqual(args[args.index('--input_prefix') + 1],
-                             str(output / f'tmp/k{k}/{edges}/{k}'))
+            if source:
+                self.assertEqual(args[args.index('--input_prefix') + 1],
+                                 str(output / f'tmp/k{k}/reduced_edges/{k}'))
+            else:
+                self.assertNotIn('--input_prefix', args)
+                self.assertEqual(args[args.index('--contig-weights') + 1],
+                                 str(output / f'tmp/k{k}/read_count/{k}.read-unitigs.fa.weights'))
             self.assertEqual(args[args.index('--kmer_from') + 1], str(source))
             self.assertEqual(args[args.index('-k') + 1], str(k))
             if source:
                 self.assertEqual(args[args.index('--contig') + 1],
                                  str(output / f'intermediate_contigs/k{source}.contigs.fa'))
-            else:
-                self.assertNotIn('--contig', args)
             for flag in ('--bubble', '--addi_contig', '--local_contig'):
                 self.assertNotIn(flag, args)
         assembles = [args for args in commands if args[1] == 'assemble']

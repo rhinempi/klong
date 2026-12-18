@@ -357,6 +357,42 @@ void SeqToSdbg::GenMercyEdges(const std::string &prefix, SeqPackage &solid_edges
         num_mercy_edges);
 }
 
+void SeqToSdbg::ReadWeightedContigs() {
+  weighted_contig_begin_ = seq_pkg_.seq_count();
+  weighted_contig_base_ = seq_pkg_.base_count();
+  FastxReader reader(opt_.contig);
+  while (auto *record = reader.ReadNext()) {
+    if (record->seq.l <= opt_.k) {
+      continue;
+    }
+    seq_pkg_.AppendReversedStringSequence(record->seq.s, record->seq.l);
+    multiplicity.push_back(0);
+  }
+  weighted_contig_end_ = seq_pkg_.seq_count();
+  const size_t num_contigs = weighted_contig_end_ - weighted_contig_begin_;
+  const size_t num_edges =
+      seq_pkg_.base_count() - weighted_contig_base_ - num_contigs * opt_.k;
+
+  std::ifstream weights(opt_.contig_weights, std::ios::binary | std::ios::ate);
+  const auto file_size = weights.tellg();
+  if (file_size < 0 ||
+      static_cast<uint64_t>(file_size) % sizeof(mul_t) != 0 ||
+      static_cast<uint64_t>(file_size) / sizeof(mul_t) != num_edges) {
+    xfatal("Expected {} uint16 edge multiplicities in {}\n", num_edges,
+           opt_.contig_weights.c_str());
+  }
+  contig_edge_multiplicity_.resize(num_edges);
+  weights.seekg(0);
+  if (num_edges &&
+      !weights.read(reinterpret_cast<char *>(contig_edge_multiplicity_.data()),
+                    file_size)) {
+    xfatal("Failed to read edge multiplicities from {}\n",
+           opt_.contig_weights.c_str());
+  }
+  xinfo("Read {} weighted contigs with {} edge multiplicities\n", num_contigs,
+        num_edges);
+}
+
 SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
   // reserve space
   {
@@ -463,12 +499,16 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
   }
 
   if (!opt_.contig.empty()) {
-    ContigReader reader(opt_.contig);
-    reader.SetExtendLoop(opt_.k_from, opt_.k)->SetMinLen(opt_.k + 1);
     bool contig_reverse = true;
-    auto n_read = reader.ReadAllWithMultiplicity(&seq_pkg_, &multiplicity,
-                                                 contig_reverse);
-    xinfo("Read {} contigs from {}.\n", n_read, opt_.contig.c_str());
+    if (opt_.contig_weights.empty()) {
+      ContigReader reader(opt_.contig);
+      reader.SetExtendLoop(opt_.k_from, opt_.k)->SetMinLen(opt_.k + 1);
+      auto n_read = reader.ReadAllWithMultiplicity(&seq_pkg_, &multiplicity,
+                                                   contig_reverse);
+      xinfo("Read {} contigs from {}.\n", n_read, opt_.contig.c_str());
+    } else {
+      ReadWeightedContigs();
+    }
     xinfo(
         "After reading contigs, sizeof seq_package: {}/{}/{}, multiplicity "
         "vector: {}/{}\n",
@@ -478,7 +518,7 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
     if (!opt_.bubble_seq.empty()) {
       ContigReader bubble_reader(opt_.bubble_seq);
       bubble_reader.SetMinLen(opt_.k + 1);
-      n_read = bubble_reader.ReadAllWithMultiplicity(&seq_pkg_, &multiplicity,
+      auto n_read = bubble_reader.ReadAllWithMultiplicity(&seq_pkg_, &multiplicity,
                                                      contig_reverse);
       xinfo("Read {} contigs from {}.\n", n_read, opt_.bubble_seq.c_str());
       xinfo(
@@ -535,7 +575,7 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
   return {
       static_cast<int64_t>(seq_pkg_.seq_count()),
       static_cast<int64_t>(seq_pkg_.size_in_byte() +
-                           multiplicity.capacity() * sizeof(mul_t)),
+                           (multiplicity.capacity() + contig_edge_multiplicity_.capacity()) * sizeof(mul_t)),
       words_per_substr_,
       0,
   };
@@ -654,6 +694,16 @@ void SeqToSdbg::Lv2ExtractSubString(OffsetFetcher &fetcher, SubstrPtr substr) {
 
     if (offset > 0 && offset + opt_.k <= seq_len) {
       counting = multiplicity[seq_view.id()];
+      if (seq_view.id() >= weighted_contig_begin_ &&
+          seq_view.id() < weighted_contig_end_) {
+        const size_t first_window =
+            seq_view.full_offset_in_pkg() - weighted_contig_base_ -
+            (seq_view.id() - weighted_contig_begin_) * opt_.k;
+        // The packed sequences are reversed, while weights follow the FASTA order.
+        const size_t window =
+            strand == 0 ? seq_len - opt_.k - offset : offset - 1;
+        counting = contig_edge_multiplicity_[first_window + window];
+      }
     }
 
     auto ptr_and_offset = seq_view.raw_address();

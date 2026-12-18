@@ -1,0 +1,10 @@
+asm(R"(
+.pushsection .rodata
+.balign 16
+.globl klong_ggcat_begin
+.globl klong_ggcat_end
+klong_ggcat_begin:
+.incbin "@GGCAT_OUTPUT@"
+klong_ggcat_end:
+.popsection
+)");

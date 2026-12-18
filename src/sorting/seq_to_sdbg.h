@@ -36,6 +36,7 @@ struct Seq2SdbgOption {
   unsigned k{0};
   unsigned k_from{0};
   std::string contig;
+  std::string contig_weights;
   std::string bubble_seq;
   std::string addi_contig;
   std::string local_contig;
@@ -75,6 +76,8 @@ class SeqToSdbg : public BaseSequenceSortingEngine {
   void Lv0Postprocess() override;
 
  private:
+  void ReadWeightedContigs();
+
   // input options
   Seq2SdbgOption opt_;
   int64_t words_per_substr_{};
@@ -82,6 +85,9 @@ class SeqToSdbg : public BaseSequenceSortingEngine {
   // big arrays
   SeqPackage seq_pkg_;
   std::vector<mul_t> multiplicity;
+  std::vector<mul_t> contig_edge_multiplicity_;
+  size_t weighted_contig_begin_{0}, weighted_contig_end_{0};
+  size_t weighted_contig_base_{0};
 
   // output
   SdbgWriter sdbg_writer_;

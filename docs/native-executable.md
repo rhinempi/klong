@@ -10,10 +10,10 @@ in the source tree for regression comparisons, not production execution.
 ## Dependencies
 
 Build dependencies are a C/C++11 compiler, CMake 3.5+, OpenMP, zlib development
-headers, and bzip2 development headers. On Ubuntu/Debian:
+headers, bzip2 development headers, Rust/Cargo 1.94, and `patch`. Install Rust with Cargo alongside the system packages.
 
 ```sh
-sudo apt-get install -y git build-essential cmake zlib1g-dev libbz2-dev
+sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev
 mkdir -p build
 cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
@@ -31,6 +31,32 @@ Only `megahit` is installed. `megahit_core` is available as an explicit
 development/test build target but the production workflow invokes its own executable with `--core`.
 Native subcommands can also be run as `megahit minimap2 ...`, `megahit flash ...`,
 or `megahit endconsensus ...`.
+
+The helper is embedded in the installed executable. Cargo fetches locked
+GGCAT dependencies when building from the pinned source archive and patch.
+Set `-DBUNDLED_GGCAT=OFF` for builds that use the legacy counter without Rust.
+
+## Initial Counting and Read Library
+
+GGCAT counts and compacts the selected reads in one run per graph k. The
+unitig FASTA and its 16-bit edge weights feed the initial SdBG directly.
+For a multi-k reduction schedule, Klong also packs these weights into edge
+records for the existing reduction code. `--count-backend legacy` selects
+the original counter. Older native runs keep their original backend on
+resume. Changing the backend rebuilds counts and downstream stages while
+reusing the read library. Explicit `--kmin-1pass` keeps the native one-pass
+builder on schedules without a reduction phase. The shared first-graph mercy
+mode also uses the legacy counter for its candidate reads. Klong retries an affected
+count with its legacy counter if GGCAT stalls during bucketing or joins.
+
+The selected raw or Lighter-corrected reads and FLASH exports feed both
+initial counting and binary-library construction. Later read-local assembly
+uses `reads.lib.bin` and `reads.lib.lib_info` for read sequences and library
+grouping. Iterative edge extraction uses `reads.lib.bin` to scan reads.
+Both read-based stages are used for later flanking rounds above k100.
+Through k100, iterative edges are opt-in with `--flanking-read-edges`.
+Legacy automatic k selection also reads the library metadata.
+Minimap2 consensus uses the FLASH-derived FASTA manifest.
 
 ## Compression
 

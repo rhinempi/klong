@@ -22,6 +22,10 @@
 #include "definitions.h"
 #include "minimap2/minimap.h"
 
+#ifndef KLONG_LEGACY_COUNTER_DEFAULT
+extern "C" const unsigned char klong_ggcat_begin[], klong_ggcat_end[];
+#endif
+
 namespace native {
 namespace {
 using Args = std::vector<std::string>;
@@ -63,6 +67,11 @@ int cpu_count() {
 }
 struct Options {
   std::string out_dir, temp_dir, out_prefix, presets;
+#ifdef KLONG_LEGACY_COUNTER_DEFAULT
+  std::string count_backend = "legacy";
+#else
+  std::string count_backend = "ggcat";
+#endif
   std::string merge_index = "hash";
   std::string merge_dedup = "sort";
   double merge_sort_memory = 128;
@@ -111,6 +120,7 @@ struct Options {
 };
 Json saved_options(const Options &options) {
   Json saved = options;
+  saved["count_backend"] = options.count_backend;
   saved["lighter_alpha"] = options.lighter_alpha;
   saved["lighter_auto_genome"] = options.lighter_auto_genome;
   return saved;
@@ -158,6 +168,7 @@ Assembly:
   --k-list LIST                Legacy shared list: reduction k<=60, flanking all
   --k-min N --k-max N --k-step N  Override k-list; odd k, even step <=28
   --min-count N                Minimum edge multiplicity [2]
+  --count-backend ggcat|legacy Initial read counter [ggcat in bundled builds]
   --merge-index fm|hash       Accepted for legacy option compatibility
   --merge-dedup bloom|sort    Accepted for legacy option compatibility
   --merge-sort-memory X       Reduced-edge sort record buffers in MiB [128]
@@ -235,6 +246,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "-t" || key == "--num-cpu-threads") opt.num_cpu_threads = integer(value());
     else if (key == "-m" || key == "--memory") opt.memory = real(value());
     else if (key == "--min-contig-len") opt.min_contig_len = integer(value());
+    else if (key == "--count-backend") opt.count_backend = value();
     else if (key == "--min-count") { opt.min_count = integer(value()); min_count_requested = true; }
     else if (key == "--mem-flag") opt.mem_flag = integer(value());
     else if (key == "--flash-min-workers") opt.flash_min_workers = integer(value());
@@ -405,7 +417,7 @@ class Driver {
   Options opt;
   struct ReadInputs { Args pe1, pe2, pe12, se; };
   ReadInputs reads;
-  std::string executable, runtime_directory, input_workspace, pigz;
+  std::string executable, runtime_directory, input_workspace, pigz, ggcat;
   std::ofstream logfile;
   Json completed = Json::object();
   Json visited = Json::object();
@@ -574,7 +586,12 @@ class Driver {
     if (opt.anchor_min_identity && (!opt.flanking_stitched_anchors || opt.anchor_graph_thread || opt.anchor_max_mismatches >= 0))
       throw Error("--anchor-min-identity requires raw --flanking-stitched-anchors without --anchor-max-mismatches");
     if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
-    if (opt.min_count == 1) { opt.no_mercy = true; opt.kmin_1pass = true; }
+    if (opt.count_backend != "ggcat" && opt.count_backend != "legacy")
+      throw Error("--count-backend must be ggcat or legacy");
+    if (opt.min_count == 1) {
+      opt.no_mercy = true;
+      if (opt.count_backend == "legacy") opt.kmin_1pass = true;
+    }
     if (opt.memory <= 0 || !std::isfinite(opt.memory)) throw Error("Memory must be positive");
     if (opt.memory < 1) {
       long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
@@ -630,7 +647,7 @@ class Driver {
                  "flash_phred_offset"})) return Rebuild::Merge;
     const bool extension = !opt.extension_k_list.empty(), reduction = !opt.reduction_k_list.empty();
     const bool flanking_schedule = changed({"flanking_k_list"});
-    if (changed({"min_count", "kmin_1pass", "reduction_k_list"}) ||
+    if (changed({"min_count", "count_backend", "kmin_1pass", "reduction_k_list"}) ||
         (opt.legacy_k_list && (opt.auto_k || previous.auto_k) && changed({"k_list", "auto_k", "legacy_k_list"})) ||
         (!reduction && changed({"extension_k_list"})) ||
         (!reduction && !extension && (flanking_schedule || changed({"no_mercy"}))))
@@ -684,6 +701,7 @@ class Driver {
       if (saved_run.value("workflow_driver", std::string()) != "native-cpp-v1")
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
       previous = saved_run.get<Options>();
+      previous.count_backend = saved_run.value("count_backend", std::string("legacy"));
       const auto coverage = saved_run.value("lighter_coverage", 0.0);
       previous.lighter_alpha = saved_run.value("lighter_alpha", coverage ? 7.0 / coverage : 0.0);
       previous.lighter_auto_genome = previous.lighter_alpha && saved_run.value("lighter_auto_genome", false);
@@ -1051,10 +1069,143 @@ class Driver {
           "--mem_flag", number(opt.mem_flag), "--output_prefix", output,
           "--num_cpu_threads", number(opt.num_cpu_threads), "--read_lib_file", lib()}, message);
   }
+  std::string weighted_reads(const std::string &prefix) const {
+    return prefix + ".read-unitigs.fa";
+  }
+  Args weighted_read_files(const std::string &prefix) const {
+    const auto fasta = weighted_reads(prefix);
+    return {fasta, fasta + ".info", fasta + ".weights"};
+  }
+  bool has_weighted_reads(const std::string &prefix) const {
+    if (opt.count_backend != "ggcat") return false;
+    const auto files = weighted_read_files(prefix);
+    return std::all_of(files.begin(), files.end(), [](const std::string &path) {
+      return exists(path) && !directory(path);
+    });
+  }
+  void add_weighted_reads(Args &args, const std::string &prefix) const {
+    const auto fasta = weighted_reads(prefix);
+    args.insert(args.end(), {"--contig", fasta, "--contig-weights", fasta + ".weights"});
+  }
+  Args count_inputs() const {
+    Args result;
+    if (opt.merge_pairs && (!reads.pe1.empty() || !reads.pe12.empty())) {
+      result = read_json(opt.out_dir + "/tmp/flash/assembly_inputs.json").get<Args>();
+    } else {
+      result = reads.pe1;
+      result.insert(result.end(), reads.pe2.begin(), reads.pe2.end());
+      result.insert(result.end(), reads.pe12.begin(), reads.pe12.end());
+    }
+    result.insert(result.end(), reads.se.begin(), reads.se.end());
+    return result;
+  }
+  const std::string &ggcat_helper() {
+#ifdef KLONG_LEGACY_COUNTER_DEFAULT
+    throw Error("This build omits GGCAT. Use --count-backend legacy or rebuild with BUNDLED_GGCAT=ON.");
+#else
+    if (ggcat.empty()) {
+      if (runtime_directory.empty()) runtime_directory = temporary_directory(opt.temp_dir + "/klong-native-");
+      const auto path = runtime_directory + "/klong-ggcat";
+      const auto bytes = reinterpret_cast<uintptr_t>(klong_ggcat_end) -
+                         reinterpret_cast<uintptr_t>(klong_ggcat_begin);
+      std::ofstream output(path, std::ios::binary);
+      output.write(reinterpret_cast<const char *>(klong_ggcat_begin), bytes);
+      output.close();
+      if (!output || chmod(path.c_str(), 0700)) throw Error("Cannot unpack the GGCAT helper");
+      ggcat = path;
+    }
+    return ggcat;
+#endif
+  }
+  bool count_with_ggcat(int k, const std::string &prefix, bool pack_edges) {
+    const auto &helper = ggcat_helper();
+    const auto work = temporary_directory(parent(prefix) + "/ggcat-");
+    try {
+      const auto fasta = work + "/unitigs.fa";
+      const auto file_budget = std::min(2.0, host_mem / double(uint64_t{1} << 30));
+      Args args{"build", "--edge-weights", "-k", number(k + 1), "-s", number(opt.min_count),
+                "-j", number(opt.num_cpu_threads), "-m", number(file_budget),
+                "-o", fasta, "-t", work + "/scratch"};
+      for (const auto &input : count_inputs()) {
+        // GGCAT uses suffixes to detect FASTX and compression.
+        const bool bzip2 = ends_with(input, ".bz2");
+        const auto alias = work + "/input." + number(args.size()) +
+                           (fastq_input(input) ? ".fq" : ".fa") + (ends_with(input, ".gz") ? ".gz" : "");
+        if (bzip2) decompress(input, alias);
+        else if (symlink(input.c_str(), alias.c_str())) throw Error("Cannot create GGCAT input alias for " + input);
+        args.push_back(alias);
+      }
+      log("Count and compact read edges with GGCAT for k = " + number(k));
+      log("command " + helper + " " + Json(args).dump(), false);
+      run(helper, args, [&](const std::string &line) { log(line, opt.verbose); },
+          work + "/stdout.log", true);
+      for (const char *suffix : {"", ".info", ".weights"})
+        if (!exists(fasta + suffix)) throw Error("GGCAT did not write " + fasta + suffix);
+      if (pack_edges) {
+        const auto packed = work + "/packed";
+        core({"pack-unitig-edges", number(k), fasta, packed},
+             "Pack GGCAT edges for reduction k = " + number(k));
+        clear_edges(prefix);
+        replace(packed + ".edges.0", prefix + ".edges.0");
+        replace(packed + ".edges.info", prefix + ".edges.info");
+      }
+      for (const char *suffix : {"", ".info", ".weights"})
+        replace(fasta + suffix, weighted_reads(prefix) + suffix);
+      remove_tree(work);
+      return true;
+    } catch (const SubcommandError &error) {
+      remove_tree(work);
+      if (error.status != 75) throw;
+      log("GGCAT made no progress for k = " + number(k) + "; retrying with the legacy counter");
+      return false;
+    } catch (...) {
+      remove_tree(work);
+      throw;
+    }
+  }
   void count(int k, bool first) {
     std::string output = first ? graph(k) : read_count(k);
-    checkpoint("count-k" + number(k), {output + ".edges.info"}, [&]() {
-      count_edges(k, output, "Extract read-counted (k+1)-mers for k = " + number(k));
+    const auto stage = "count-k" + number(k);
+    const auto message = "Extract read-counted (k+1)-mers for k = " + number(k);
+    // Shared first-graph mercy needs candidate reads from the original counter.
+    const bool shared_mercy = !opt.no_mercy && opt.reduction_k_list.empty() && opt.extension_k_list.empty();
+    if (opt.count_backend == "legacy" || shared_mercy) {
+      checkpoint(stage, {output + ".edges.info"}, [&]() {
+        remove_file(output + ".count-source");
+        for (const auto &path : weighted_read_files(output)) remove_file(path);
+        clear_edges(output);
+        count_edges(k, output, message);
+      });
+      return;
+    }
+    const bool pack_edges = opt.reduction_k_list.size() > 1;
+    const auto receipt = output + ".count-source";
+    Args outputs{receipt};
+    if (exists(receipt)) {
+      std::ifstream source(receipt);
+      std::string backend;
+      source >> backend;
+      if (backend == "ggcat") {
+        const auto files = weighted_read_files(output);
+        outputs.insert(outputs.end(), files.begin(), files.end());
+      }
+      if (pack_edges || backend == "legacy")
+        outputs.insert(outputs.end(), {output + ".edges.0", output + ".edges.info"});
+      if (backend != "ggcat" && backend != "legacy") completed.erase(phase() + stage);
+    }
+    // A rerun may legitimately change from weighted files to packed fallback files.
+    if (!std::all_of(outputs.begin(), outputs.end(), [](const std::string &path) { return exists(path); }))
+      completed.erase(phase() + stage);
+    checkpoint(stage, {receipt}, [&]() {
+      remove_file(receipt);
+      for (const auto &path : weighted_read_files(output)) remove_file(path);
+      clear_edges(output);
+      if (count_with_ggcat(k, output, pack_edges)) {
+        atomic_text(receipt, "ggcat\n");
+      } else {
+        count_edges(k, output, message);
+        atomic_text(receipt, "legacy\n");
+      }
     });
   }
   void start_flanking() {
@@ -1072,7 +1223,8 @@ class Driver {
     checkpoint(name, {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(k, output, from);
       args.insert(args.end(), common.begin(), common.end());
-      args.insert(args.end(), {"--input_prefix", input});
+      if (!from && has_weighted_reads(input)) add_weighted_reads(args, input);
+      else args.insert(args.end(), {"--input_prefix", input});
       if (from) args.insert(args.end(), {"--contig", contig(from) + ".contigs.fa"});
       core(args, "Build graph for k = " + number(k) + " from " + input +
                      (from ? " and k = " + number(from) + " contigs" : ""));
@@ -1171,7 +1323,9 @@ class Driver {
       uint64_t bases = 0;
       const bool high_k = from && local_assembly_round(Phase::Flanking, k);
       const bool consensus_only = opt.flanking_consensus_only && from && !high_k;
-      if (!consensus_only && exists(output + ".edges.0")) {
+      if (!from && has_weighted_reads(output)) {
+        add_weighted_reads(args, output);
+      } else if (!consensus_only && exists(output + ".edges.0")) {
         args.insert(args.end(), {"--input_prefix", output});
         for (int shard = 0; exists(output + ".edges." + number(shard)); ++shard)
           bases += size(output + ".edges." + number(shard));

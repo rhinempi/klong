@@ -47,14 +47,14 @@ docker run -v $(pwd):/workspace -w /workspace --user $(id -u):$(id -g) vout/mega
 
 #### Prerequisites
 
--   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, and C/C++11 compilers with OpenMP.
+-   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, C/C++11 compilers with OpenMP, Rust/Cargo 1.94, and `patch`.
 -   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2). FLASH, Minimap2, and optional pigz are bundled. Python is only needed for the optional regression-test harness.
 
 On Ubuntu/Debian, install the prerequisites with:
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y git build-essential cmake zlib1g-dev libbz2-dev
+sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev
 ```
 
 ```sh
@@ -73,7 +73,11 @@ cmake --build . --target simple_test
 # cmake --build . --target install
 ```
 
-The executable is `build/megahit`. Pigz is compiled and embedded by default;
+The executable is `build/megahit`, with the patched GGCAT helper embedded.
+GGCAT is the default initial read counter. Use `--count-backend legacy` for the
+original counter, or `-DBUNDLED_GGCAT=OFF` for a build without Rust.
+
+Pigz is compiled and embedded by default;
 if its optional build fails, the executable still builds and uses native zlib gzip.
 The build commands above and pigz helper also work with CMake older than 3.13.
 No submodule initialization or separate FLASH, Minimap2, or pigz installation is needed.

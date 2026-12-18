@@ -5,13 +5,20 @@ WORKDIR /root/megahit
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bzip2 \
+    ca-certificates \
+    curl \
     cmake \
     gzip \
     g++ \
     libgomp1 \
+    libbz2-dev \
     make \
+    patch \
     python \
     zlib1g-dev && \
+    curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs && \
+    sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.94.0 && \
+    rm /tmp/rustup-init.sh && \
     rm -rf build && \
     mkdir -p build && \
     cd build && \

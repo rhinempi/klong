@@ -12,6 +12,10 @@
 namespace native {
 using Json = nlohmann::json;
 struct Error : std::runtime_error { using std::runtime_error::runtime_error; };
+struct SubcommandError : Error {
+  SubcommandError(const std::string &message, int status) : Error(message), status(status) {}
+  int status;
+};
 bool exists(const std::string &path);
 bool directory(const std::string &path);
 uint64_t size(const std::string &path);
@@ -39,7 +43,7 @@ void read_fasta(const std::string &path,
                 const std::function<void(const std::string &, const std::string &)> &record);
 void run(const std::string &executable, const std::vector<std::string> &arguments,
          const std::function<void(const std::string &)> &stderr_line,
-         const std::string &stdout_path = "");
+         const std::string &stdout_path = "", bool watch_idle = false);
 struct LoggedCommand {
   std::vector<std::string> arguments;
   std::string log_path;

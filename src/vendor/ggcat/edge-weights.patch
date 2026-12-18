@@ -1,0 +1,986 @@
+--- a/crates/config/src/lib.rs
++++ b/crates/config/src/lib.rs
+@@ -146,6 +146,15 @@
+ }
+ 
+ // Functions depending on global config parameters set at runtime
++pub mod palindrome_weights;
++
++pub static EXPORT_EDGE_WEIGHTS: AtomicBool = AtomicBool::new(false);
++
++#[inline]
++pub fn export_edge_weights() -> bool {
++    EXPORT_EDGE_WEIGHTS.load(Ordering::Relaxed)
++}
++
+ pub static KEEP_FILES: AtomicBool = AtomicBool::new(false);
+ pub static INTERMEDIATE_COMPRESSION_LEVEL_SLOW: AtomicU32 = AtomicU32::new(3);
+ pub static INTERMEDIATE_COMPRESSION_LEVEL_FAST: AtomicU32 = AtomicU32::new(0);
+--- a/crates/cmdline/src/main.rs
++++ b/crates/cmdline/src/main.rs
+@@ -162,6 +162,10 @@
+     #[arg(short, long)]
+     pub colors: bool,
+ 
++    /// Write Klong-compatible per-k-mer .weights and FASTA .info sidecars
++    #[arg(long, conflicts_with_all = ["colors", "colored_input_lists", "output-mode", "gfa_output_v1", "gfa_output_v2"])]
++    pub edge_weights: bool,
++
+     /// The lists of input files with colors in format <COLOR_NAME><TAB><FILE_PATH>
+     #[arg(short = 'd', long = "colored-input-lists")]
+     pub colored_input_lists: Vec<PathBuf>,
+@@ -354,6 +358,20 @@
+ }
+ 
+ fn run_assembler_from_args(instance: &GGCATInstance, args: AssemblerArgs) {
++    if args.edge_weights {
++        let extension = args.output_file.extension().and_then(|ext| ext.to_str());
++        if !matches!(extension, Some("fa" | "fasta" | "fna"))
++            || args.step != AssemblerStartingStep::MinimizerBucketing
++            || args.last_step != AssemblerStartingStep::FinalStep
++            || args.common_args.only_bstats
++            || args.common_args.forward_only
++        {
++            eprintln!("Edge weights require a complete canonical graph build with plain FASTA output");
++            exit(1);
++        }
++    }
++    config::EXPORT_EDGE_WEIGHTS.store(args.edge_weights, Ordering::Relaxed);
++
+     let mut inputs: Vec<_> = args.input.iter().cloned().map(|f| (f, None)).collect();
+ 
+     if (args.input_lists.len() > 0 || args.input.len() > 0) && args.colored_input_lists.len() > 0 {
+@@ -393,7 +411,13 @@
+         }
+     }
+ 
+-    let color_names: Vec<_> = if args.colored_input_lists.is_empty() {
++    let color_names: Vec<_> = if args.edge_weights {
++        // Positional run storage is reused for weights. All input files share one source.
++        for (_, source) in &mut inputs {
++            *source = Some(0);
++        }
++        vec!["reads".to_string()]
++    } else if args.colored_input_lists.is_empty() {
+         // Standard colors (input file names)
+         inputs
+             .iter()
+@@ -482,7 +506,7 @@
+             args.common_args.threads_count,
+             args.common_args.forward_only,
+             args.common_args.minimizer_length,
+-            args.colors,
++            args.colors || args.edge_weights,
+             args.min_multiplicity,
+             if args.generate_maximal_unitigs_links {
+                 ExtraElaboration::UnitigLinks
+--- a/crates/colors/src/colors_manager.rs
++++ b/crates/colors/src/colors_manager.rs
+@@ -6,6 +6,7 @@
+ use io::concurrent::temp_reads::extra_data::{
+     SequenceExtraDataCombiner, SequenceExtraDataConsecutiveCompression, TempBuffer,
+ };
++use io::compressed_read::CompressedRead;
+ use io::ident_writer::IdentSequenceWriter;
+ use nightly_quirks::prelude::*;
+ use parallel_processor::fast_smart_bucket_sort::FastSortable;
+@@ -126,6 +127,12 @@
+         + 'static;
+     type TableColorEntry: Copy + Default + Debug;
+ 
++    /// Use the positional metadata stream for native edge weights when requested.
++    #[inline]
++    fn edge_weight(_multiplicity: usize) -> Option<Self::TableColorEntry> {
++        None
++    }
++
+     type GlobalColorsTableWriter: Sync + Send + 'static;
+     type GlobalColorsTableReader: ColorMapReader + Sync + Send + 'static;
+ 
+@@ -250,6 +257,15 @@
+         colors_buffer: &mut TempBuffer<Self::PartialUnitigsColorStructure>,
+     ) -> Self::PartialUnitigsColorStructure;
+ 
++    fn encode_read_weights(
++        ts: &mut Self::TempUnitigColorStructure,
++        colors_buffer: &mut TempBuffer<Self::PartialUnitigsColorStructure>,
++        _read: CompressedRead<'_>,
++        _k: usize,
++    ) -> Self::PartialUnitigsColorStructure {
++        Self::encode_part_unitigs_colors(ts, colors_buffer)
++    }
++
+     fn debug_tucs(str: &Self::TempUnitigColorStructure, seq: &[u8]);
+     fn debug_colors<MH: HashFunctionFactory>(
+         data: &Self::ColorsBufferTempStructure,
+--- a/crates/colors/src/managers/multiple.rs
++++ b/crates/colors/src/managers/multiple.rs
+@@ -8,7 +8,7 @@
+ use hashbrown::HashMap;
+ use hashes::ExtendableHashTraitType;
+ use hashes::{HashFunction, HashFunctionFactory};
+-use io::compressed_read::CompressedReadIndipendent;
++use io::compressed_read::{CompressedRead, CompressedReadIndipendent};
+ use io::concurrent::temp_reads::extra_data::{
+     SequenceExtraData, SequenceExtraDataTempBufferManagement, TempBuffer,
+ };
+@@ -64,6 +64,11 @@
+ impl ColorsMergeManager for MultipleColorsManager {
+     type SingleKmerColorDataType = ColorIndexType;
+     type TableColorEntry = ColorIndexType;
++
++    #[inline]
++    fn edge_weight(multiplicity: usize) -> Option<Self::TableColorEntry> {
++        config::export_edge_weights().then_some(multiplicity.min(u16::MAX as usize) as ColorIndexType)
++    }
+     type GlobalColorsTableWriter = ColorsMemMapWriter<DefaultColorsSerializer>;
+     type GlobalColorsTableReader = ();
+ 
+@@ -465,6 +470,64 @@
+         }
+     }
+ 
++    fn encode_read_weights(
++        ts: &mut Self::TempUnitigColorStructure,
++        colors_buffer: &mut TempBuffer<Self::PartialUnitigsColorStructure>,
++        read: CompressedRead<'_>,
++        k: usize,
++    ) -> Self::PartialUnitigsColorStructure {
++        if !config::export_edge_weights() || k % 2 != 0 {
++            return Self::encode_part_unitigs_colors(ts, colors_buffer);
++        }
++
++        let half = k / 2;
++        let mut corrections = (0..=read.get_length() - k)
++            .filter_map(|start| {
++                // Both indices are within this k-mer window in the packed read.
++                let symmetric = (0..half).rev().all(|i| unsafe {
++                    read.get_base_unchecked(start + i)
++                        == (read.get_base_unchecked(start + k - 1 - i) ^ 2)
++                });
++                symmetric.then(|| {
++                    let bases: Vec<_> = read.sub_slice(start..start + k).as_bases_iter().collect();
++                    (start, config::palindrome_weights::get(&bases) as ColorIndexType)
++                })
++            })
++            .peekable();
++
++        colors_buffer.colors.clear();
++        let mut start = 0;
++        for run in ts.colors.iter().copied() {
++            let end = start + run.counter;
++            while let Some(&(position, weight)) = corrections.peek() {
++                if position >= end {
++                    break;
++                }
++                if position > start {
++                    colors_buffer.colors.push(KmerSerializedColor {
++                        color: run.color,
++                        counter: position - start,
++                    });
++                }
++                colors_buffer.colors.push(KmerSerializedColor {
++                    color: weight,
++                    counter: 1,
++                });
++                start = position + 1;
++                corrections.next();
++            }
++            if end > start {
++                colors_buffer.colors.push(KmerSerializedColor {
++                    color: run.color,
++                    counter: end - start,
++                });
++            }
++            start = end;
++        }
++
++        Self::get_color_from_fully_joined_buffer(colors_buffer)
++    }
++
+     fn debug_tucs(str: &Self::TempUnitigColorStructure, seq: &[u8]) {
+         let sum: usize = str
+             .colors
+@@ -701,6 +764,17 @@
+     }
+ }
+ 
++fn write_positional_run(stream: &mut impl Write, run: KmerSerializedColor) {
++    if config::export_edge_weights() {
++        let weight = (run.color as u16).to_le_bytes();
++        for _ in 0..run.counter {
++            stream.write_all(&weight).unwrap();
++        }
++    } else {
++        write!(stream, " C:{:x}:{}", run.color, run.counter).unwrap();
++    }
++}
++
+ impl IdentSequenceWriter for UnitigColorData {
+     type PartialConnectionData = Option<KmerSerializedColor>;
+ 
+@@ -721,7 +795,7 @@
+             }
+ 
+             if let Some(prev) = partial_data.take() {
+-                write!(stream, " C:{:x}:{}", prev.color, prev.counter).unwrap();
++                write_positional_run(stream, prev);
+             }
+             *partial_data = Some(run);
+         });
+@@ -729,12 +803,7 @@
+ 
+     fn flush_partial_as_ident(partial_data: Self::PartialConnectionData, stream: &mut impl Write) {
+         if let Some(partial_data) = partial_data {
+-            write!(
+-                stream,
+-                " C:{:x}:{}",
+-                partial_data.color, partial_data.counter
+-            )
+-            .unwrap();
++            write_positional_run(stream, partial_data);
+         }
+     }
+ 
+--- a/crates/assembler_minimizer_bucketing/src/lib.rs
++++ b/crates/assembler_minimizer_bucketing/src/lib.rs
+@@ -40,6 +40,13 @@
+     pub duplicates_bucket: BucketIndexType,
+     _phantom: PhantomData<CD>,
+     canonical: bool,
++    palindrome_counts: config::palindrome_weights::Counts,
++}
++
++impl<CD: MinimizerBucketingSeqColorData> Drop for AssemblerMinimizerBucketingExecutor<CD> {
++    fn drop(&mut self) {
++        config::palindrome_weights::merge(std::mem::take(&mut self.palindrome_counts));
++    }
+ }
+ 
+ pub struct AssemblerPreprocessInfo<CD: MinimizerBucketingSeqColorData> {
+@@ -95,6 +102,7 @@
+             global_data: global_data.clone(),
+             duplicates_bucket: global_data.buckets_count.normal_buckets_count as u16,
+             canonical: global_data.canonical,
++            palindrome_counts: Default::default(),
+             _phantom: PhantomData,
+         }
+     }
+@@ -110,6 +118,7 @@
+             global_data: global_data.clone(),
+             duplicates_bucket,
+             canonical: global_data.canonical,
++            palindrome_counts: Default::default(),
+             _phantom: PhantomData,
+         }
+     }
+@@ -146,6 +155,13 @@
+             },
+             &mut preprocess_info.color_info_buffer,
+         );
++        if config::export_edge_weights() && self.canonical {
++            config::palindrome_weights::count_read(
++                &mut self.palindrome_counts,
++                sequence.seq,
++                self.global_data.k,
++            );
++        }
+         preprocess_info.include_first = true;
+         preprocess_info.include_last = true;
+     }
+@@ -330,7 +346,7 @@
+         k,
+         m,
+         (),
+-        Some(k - 1),
++        (!config::export_edge_weights()).then_some(k - 1),
+         false,
+         k,
+         chunking_size_threshold,
+--- a/crates/assembler_kmers_merge/src/final_executor.rs
++++ b/crates/assembler_kmers_merge/src/final_executor.rs
+@@ -125,9 +125,11 @@
+         #[cfg(feature = "support_kmer_counters")]
+         counters: io::partial_unitigs_extra_data::SequenceAbundance,
+     ) {
+-        let colors = color_types::ColorsMergeManagerType::<CX>::encode_part_unitigs_colors(
++        let colors = color_types::ColorsMergeManagerType::<CX>::encode_read_weights(
+             &mut colors_data.unitigs_temp_colors,
+             &mut colors_data.temp_color_buffer.0,
++            out_seq,
++            k,
+         );
+ 
+         if is_circular && let Some(lonely_circular_unitigs) = lonely_circular_unitigs {
+@@ -362,15 +364,18 @@
+                                 &mut self.colors_data.unitigs_temp_colors,
+                             );
+ 
+-                            single_entry_colors.clear();
+-                            single_entry_colors.extend_from_slice(
+-                                read.extra
+-                                    .get_unique_color(superkmers_extra_buffer),
+-                            );
+-                            let color = CX::ColorsMergeManagerType::assign_color(
+-                                &self.colors_data.colors_global_table,
+-                                &mut single_entry_colors,
+-                            );
++                            let color =
++                                CX::ColorsMergeManagerType::edge_weight(read.multiplicity as usize)
++                                    .unwrap_or_else(|| {
++                                        single_entry_colors.clear();
++                                        single_entry_colors.extend_from_slice(
++                                            read.extra.get_unique_color(superkmers_extra_buffer),
++                                        );
++                                        CX::ColorsMergeManagerType::assign_color(
++                                            &self.colors_data.colors_global_table,
++                                            &mut single_entry_colors,
++                                        )
++                                    });
+                             CX::ColorsMergeManagerType::extend_forward_with_color(
+                                 &mut self.colors_data.unitigs_temp_colors,
+                                 color,
+--- a/crates/assembler_kmers_merge/src/unitigs_extender/hashmap.rs
++++ b/crates/assembler_kmers_merge/src/unitigs_extender/hashmap.rs
+@@ -181,7 +181,7 @@
+             ts: &mut color_types::TempUnitigColorStructure<CX>,
+             entry_color: color_types::HashMapTempColorIndex<CX>,
+         ),
+-        #[cfg(feature = "support_kmer_counters")] is_forward: bool,
++        is_forward: bool,
+         #[cfg(feature = "support_kmer_counters")]
+         counters: &mut io::partial_unitigs_extra_data::SequenceAbundance,
+     ) -> Option<MH::HashTypeExtendable> {
+@@ -262,11 +262,29 @@
+                 }
+ 
+                 if CX::COLORS_ENABLED {
+-                    colors_function(
+-                        &self.temp_colors,
+-                        &mut colors_data.unitigs_temp_colors,
+-                        entryref.color_index,
+-                    );
++                    if let Some(weight) = CX::ColorsMergeManagerType::edge_weight(
++                        entryref.get_kmer_multiplicity(),
++                    ) {
++                        if is_forward {
++                            CX::ColorsMergeManagerType::extend_forward_with_color(
++                                &mut colors_data.unitigs_temp_colors,
++                                weight,
++                                1,
++                            );
++                        } else {
++                            CX::ColorsMergeManagerType::extend_backward_with_color(
++                                &mut colors_data.unitigs_temp_colors,
++                                weight,
++                                1,
++                            );
++                        }
++                    } else {
++                        colors_function(
++                            &self.temp_colors,
++                            &mut colors_data.unitigs_temp_colors,
++                            entryref.color_index,
++                        );
++                    }
+                 }
+ 
+                 // Flag the entry as already used
+@@ -497,11 +515,21 @@
+             backward_seq[..].copy_from_slice(&forward_seq[..]);
+             backward_seq.reverse();
+ 
+-            CX::ColorsMergeManagerType::extend_forward(
+-                &self.temp_colors,
+-                &mut colors_data.unitigs_temp_colors,
+-                rhentry.color_index,
+-            );
++            if let Some(weight) =
++                CX::ColorsMergeManagerType::edge_weight(rhentry.get_kmer_multiplicity())
++            {
++                CX::ColorsMergeManagerType::extend_forward_with_color(
++                    &mut colors_data.unitigs_temp_colors,
++                    weight,
++                    1,
++                );
++            } else {
++                CX::ColorsMergeManagerType::extend_forward(
++                    &self.temp_colors,
++                    &mut colors_data.unitigs_temp_colors,
++                    rhentry.color_index,
++                );
++            }
+             rhentry.set_used();
+ 
+             #[cfg(feature = "support_kmer_counters")]
+@@ -525,7 +553,6 @@
+                         MH::manual_roll_forward,
+                         MH::manual_roll_reverse,
+                         CX::ColorsMergeManagerType::extend_forward,
+-                        #[cfg(feature = "support_kmer_counters")]
+                         true,
+                         #[cfg(feature = "support_kmer_counters")]
+                         &mut counters,
+@@ -544,7 +571,6 @@
+                         MH::manual_roll_reverse,
+                         MH::manual_roll_forward,
+                         CX::ColorsMergeManagerType::extend_backward,
+-                        #[cfg(feature = "support_kmer_counters")]
+                         false,
+                         #[cfg(feature = "support_kmer_counters")]
+                         &mut counters,
+--- a/crates/assembler_kmers_merge/src/unitigs_extender/sorting.rs
++++ b/crates/assembler_kmers_merge/src/unitigs_extender/sorting.rs
+@@ -564,10 +564,13 @@
+                         self.supertigs.push(Supertig {
+                             read,
+                             color: if CX::COLORS_ENABLED {
+-                                CX::ColorsMergeManagerType::assign_color(
+-                                    &colors_data.colors_global_table,
+-                                    &mut self.unitig_colors,
+-                                )
++                                CX::ColorsMergeManagerType::edge_weight(multiplicity)
++                                    .unwrap_or_else(|| {
++                                        CX::ColorsMergeManagerType::assign_color(
++                                            &colors_data.colors_global_table,
++                                            &mut self.unitig_colors,
++                                        )
++                                    })
+                             } else {
+                                 Default::default()
+                             },
+--- a/crates/sequence_output/src/structured_sequences/fasta.rs
++++ b/crates/sequence_output/src/structured_sequences/fasta.rs
+@@ -13,6 +13,7 @@
+ use io::partial_unitigs_extra_data::PartialUnitigExtraData;
+ use lz4::{BlockMode, BlockSize, ContentChecksum};
+ use std::fs::File;
++use std::ffi::OsString;
+ use std::io::{BufWriter, Write};
+ use std::marker::PhantomData;
+ use std::path::{Path, PathBuf};
+@@ -32,9 +33,48 @@
+ pub struct FastaWriter<CX: ColorsManager, LinksInfo: IdentSequenceWriter> {
+     writer: Box<dyn Write>,
+     path: PathBuf,
++    weights: Option<WeightOutput>,
+     _phantom: PhantomData<(CX, LinksInfo)>,
+ }
+ 
++pub struct FastaOutputBuffer {
++    fasta: Vec<u8>,
++    weights: Vec<u8>,
++    weights_flushed: u64,
++    records: u64,
++    bases: u64,
++}
++
++impl FastaOutputBuffer {
++    fn positional_output(&mut self) -> &mut Vec<u8> {
++        if config::export_edge_weights() {
++            &mut self.weights
++        } else {
++            &mut self.fasta
++        }
++    }
++
++    fn weight_bytes(&self) -> u64 {
++        self.weights_flushed + self.weights.len() as u64
++    }
++
++    fn needs_flush(&self) -> bool {
++        self.fasta.len().max(self.weights.len()) > DEFAULT_OUTPUT_BUFFER_SIZE
++    }
++}
++
++struct WeightOutput {
++    writer: BufWriter<File>,
++    records: u64,
++    bases: u64,
++}
++
++fn sidecar_path(path: &Path, suffix: &str) -> OsString {
++    let mut sidecar = path.as_os_str().to_os_string();
++    sidecar.push(suffix);
++    sidecar
++}
++
+ unsafe impl<CX: ColorsManager, LinksInfo: IdentSequenceWriter> Send for FastaWriter<CX, LinksInfo> {}
+ 
+ unsafe impl<CX: ColorsManager, LinksInfo: IdentSequenceWriter> Sync for FastaWriter<CX, LinksInfo> {}
+@@ -54,6 +94,7 @@
+                 compress_stream,
+             ))),
+             path: path.as_ref().to_path_buf(),
++            weights: None,
+             _phantom: PhantomData,
+         }
+     }
+@@ -76,6 +117,7 @@
+                 compress_stream,
+             ))),
+             path: path.as_ref().to_path_buf(),
++            weights: None,
+             _phantom: PhantomData,
+         }
+     }
+@@ -93,6 +135,7 @@
+                 compress_stream,
+             ))),
+             path: path.as_ref().to_path_buf(),
++            weights: None,
+             _phantom: PhantomData,
+         }
+     }
+@@ -109,6 +152,7 @@
+                 compress_stream,
+             ))),
+             path: path.as_ref().to_path_buf(),
++            weights: None,
+             _phantom: PhantomData,
+         }
+     }
+@@ -125,17 +169,27 @@
+                 compress_stream,
+             ))),
+             path: path.as_ref().to_path_buf(),
++            weights: None,
+             _phantom: PhantomData,
+         }
+     }
+ 
+     fn new_plain(path: impl AsRef<Path>) -> Self {
++        let weights = config::export_edge_weights().then(|| WeightOutput {
++            writer: BufWriter::with_capacity(
++                DEFAULT_OUTPUT_BUFFER_SIZE,
++                File::create(sidecar_path(path.as_ref(), ".weights")).unwrap(),
++            ),
++            records: 0,
++            bases: 0,
++        });
+         FastaWriter {
+             writer: Box::new(SequencesWriterWrapper::new(BufWriter::with_capacity(
+                 DEFAULT_OUTPUT_BUFFER_SIZE,
+                 File::create(&path).unwrap(),
+             ))),
+             path: path.as_ref().to_path_buf(),
++            weights,
+             _phantom: PhantomData,
+         }
+     }
+@@ -144,10 +198,16 @@
+ impl<CX: ColorsManager, LinksInfo: IdentSequenceWriter> StructuredSequenceBackend<CX, LinksInfo>
+     for FastaWriter<CX, LinksInfo>
+ {
+-    type SequenceTempBuffer = Vec<u8>;
++    type SequenceTempBuffer = FastaOutputBuffer;
+ 
+     fn alloc_temp_buffer(_: usize) -> Self::SequenceTempBuffer {
+-        Vec::with_capacity(DEFAULT_PER_CPU_BUFFER_SIZE.as_bytes())
++        FastaOutputBuffer {
++            fasta: Vec::with_capacity(DEFAULT_PER_CPU_BUFFER_SIZE.as_bytes()),
++            weights: Vec::new(),
++            weights_flushed: 0,
++            records: 0,
++            bases: 0,
++        }
+     }
+ 
+     fn write_sequence(
+@@ -169,9 +229,11 @@
+         let bases_count =
+             sequence.get_length() + extra_info.mode.get_total_length(&extra_buffers.0.1);
+ 
++        let first_weight_byte = buffer.weight_bytes();
++
+         #[cfg(feature = "support_kmer_counters")]
+         write!(
+-            buffer,
++            buffer.fasta,
+             ">{} LN:i:{} KC:i:{} km:f:{:.1}",
+             sequence_index,
+             bases_count,
+@@ -181,7 +243,7 @@
+         .unwrap();
+ 
+         #[cfg(not(feature = "support_kmer_counters"))]
+-        write!(buffer, ">{} LN:i:{}", sequence_index, bases_count,).unwrap();
++        write!(buffer.fasta, ">{} LN:i:{}", sequence_index, bases_count,).unwrap();
+ 
+         let mut links_partial_data = Default::default();
+         let mut colors_partial_data = Default::default();
+@@ -192,12 +254,12 @@
+                     &mut colors_partial_data,
+                     (0, None),
+                     false,
+-                    buffer,
++                    buffer.positional_output(),
+                     &extra_buffers.0.0,
+                 );
+                 PartialUnitigsColorStructure::<CX>::flush_partial_as_ident(
+                     colors_partial_data,
+-                    buffer,
++                    buffer.positional_output(),
+                 );
+ 
+                 let mut links_partial_data = Default::default();
+@@ -205,14 +267,14 @@
+                     &mut links_partial_data,
+                     (0, None),
+                     false,
+-                    buffer,
++                    &mut buffer.fasta,
+                     &extra_buffers.1,
+                 );
+-                LinksInfo::flush_partial_as_ident(links_partial_data, buffer);
++                LinksInfo::flush_partial_as_ident(links_partial_data, &mut buffer.fasta);
+ 
+-                buffer.extend_from_slice(b"\n");
+-                buffer.extend(sequence.as_bases_iter());
+-                buffer.extend_from_slice(b"\n");
++                buffer.fasta.extend_from_slice(b"\n");
++                buffer.fasta.extend(sequence.as_bases_iter());
++                buffer.fasta.extend_from_slice(b"\n");
+             }
+             io::partial_unitigs_extra_data::PartialUnitigMode::Indirect { .. } => {
+                 indirect_read_extract_parts::<CX, true, false>(
+@@ -229,10 +291,10 @@
+                             &mut colors_partial_data,
+                             color_range,
+                             is_rc,
+-                            buffer,
++                            buffer.positional_output(),
+                             color_buffer,
+                         );
+-                        if buffer.len() > DEFAULT_OUTPUT_BUFFER_SIZE {
++                        if buffer.needs_flush() {
+                             flush_callback(buffer)
+                         }
+                     },
+@@ -240,18 +302,18 @@
+ 
+                 PartialUnitigsColorStructure::<CX>::flush_partial_as_ident(
+                     colors_partial_data,
+-                    buffer,
++                    buffer.positional_output(),
+                 );
+ 
+                 links_info.write_as_ident(
+                     &mut links_partial_data,
+                     (0, None),
+                     false,
+-                    buffer,
++                    &mut buffer.fasta,
+                     &extra_buffers.1,
+                 );
+-                LinksInfo::flush_partial_as_ident(links_partial_data, buffer);
+-                buffer.extend_from_slice(b"\n");
++                LinksInfo::flush_partial_as_ident(links_partial_data, &mut buffer.fasta);
++                buffer.fasta.extend_from_slice(b"\n");
+                 indirect_read_extract_parts::<CX, false, true>(
+                     &mut extract_workdata.file_buffer,
+                     &mut extract_workdata.file_color_buffer,
+@@ -262,16 +324,29 @@
+                     indirect_file.as_ref().unwrap(),
+                     |part, _, _, is_rc, _, _| {
+                         if is_rc {
+-                            buffer.extend(part.as_reverse_complement_bases_iter());
++                            buffer.fasta.extend(part.as_reverse_complement_bases_iter());
+                         } else {
+-                            buffer.extend(part.as_bases_iter())
++                            buffer.fasta.extend(part.as_bases_iter())
+                         }
+-                        if buffer.len() > DEFAULT_OUTPUT_BUFFER_SIZE {
++                        if buffer.needs_flush() {
+                             flush_callback(buffer)
+                         }
+                     },
+                 );
+-                buffer.extend_from_slice(b"\n");
++                buffer.fasta.extend_from_slice(b"\n");
++            }
++        }
++
++        if config::export_edge_weights() {
++            assert_eq!(
++                buffer.weight_bytes() - first_weight_byte,
++                2 * (bases_count - k + 1) as u64,
++                "incorrect number of weights for unitig {sequence_index}",
++            );
++            buffer.records += 1;
++            buffer.bases += bases_count as u64;
++            if buffer.needs_flush() {
++                flush_callback(buffer);
+             }
+         }
+     }
+@@ -281,11 +356,28 @@
+     }
+ 
+     fn flush_temp_buffer(&mut self, buffer: &mut Self::SequenceTempBuffer) {
+-        self.writer.write_all(buffer).unwrap();
+-        buffer.clear();
++        self.writer.write_all(&buffer.fasta).unwrap();
++        buffer.fasta.clear();
++        if let Some(weights) = &mut self.weights {
++            weights.writer.write_all(&buffer.weights).unwrap();
++            buffer.weights_flushed += buffer.weights.len() as u64;
++            buffer.weights.clear();
++            weights.records += std::mem::take(&mut buffer.records);
++            weights.bases += std::mem::take(&mut buffer.bases);
++        }
+     }
+ 
+-    fn finalize(self) {}
++    fn finalize(mut self) {
++        if let Some(weights) = &mut self.weights {
++            self.writer.flush().unwrap();
++            weights.writer.flush().unwrap();
++            std::fs::write(
++                sidecar_path(&self.path, ".info"),
++                format!("{} {}\n", weights.records, weights.bases),
++            )
++            .unwrap();
++        }
++    }
+ }
+ 
+ impl<CX: ColorsManager, LinksInfo: IdentSequenceWriter> Drop for FastaWriter<CX, LinksInfo> {
+--- a/crates/io/src/sequences_reader.rs
++++ b/crates/io/src/sequences_reader.rs
+@@ -47,10 +47,23 @@
+         }
+     }
+ 
+-    fn normalize_sequence(seq: &mut [u8]) {
++    fn normalize_sequence(seq: &mut [u8]) -> &[u8] {
++        if config::export_edge_weights() {
++            // Match Klong's packed read library: keep the first non-N run.
++            let is_n = |base: &u8| matches!(base, b'N' | b'n');
++            let start = seq.iter().position(|base| !is_n(base)).unwrap_or(seq.len());
++            let end = seq[start..].iter().position(is_n).map_or(seq.len(), |n| start + n);
++            let retained = &mut seq[start..end];
++            for base in retained.iter_mut() {
++                let normalized = SEQ_LETTERS_MAPPING[*base as usize];
++                *base = if normalized == b'N' { b'A' } else { normalized };
++            }
++            return retained;
++        }
+         for el in seq.iter_mut() {
+             *el = SEQ_LETTERS_MAPPING[*el as usize];
+         }
++        seq
+     }
+ 
+     pub fn process_file_extended<F: FnMut(DnaSequence)>(
+@@ -130,10 +143,11 @@
+                 // If a new ident line is found (or it's the last line)
+                 else if finished || (new_line && line.len() > 0 && line[0] == b'>') {
+                     if intermediate[SEQ_STATE].len() > 0 {
+-                        Self::normalize_sequence(&mut intermediate[SEQ_STATE]);
++                        let [ident, sequence, ..] = &mut intermediate;
++                        let sequence = Self::normalize_sequence(sequence);
+                         func(DnaSequence {
+-                            ident_data: &intermediate[IDENT_STATE],
+-                            seq: &intermediate[SEQ_STATE],
++                            ident_data: ident,
++                            seq: sequence,
+                             format: DnaSequencesFileType::FASTA,
+                         });
+                     }
+@@ -161,10 +175,11 @@
+ 
+                 if let Some(copyback) = line_split_copyback {
+                     if intermediate[SEQ_STATE].len() >= flush_size {
+-                        Self::normalize_sequence(&mut intermediate[SEQ_STATE]);
++                        let [ident, sequence, ..] = &mut intermediate;
++                        let sequence = Self::normalize_sequence(sequence);
+                         func(DnaSequence {
+-                            ident_data: &intermediate[IDENT_STATE],
+-                            seq: &intermediate[SEQ_STATE],
++                            ident_data: ident,
++                            seq: sequence,
+                             format: DnaSequencesFileType::FASTQ,
+                         });
+                         let copy_start = intermediate[SEQ_STATE].len() - copyback;
+@@ -186,55 +201,52 @@
+         remove_file: bool,
+     ) {
+         let mut state = IDENT_STATE;
+-        let mut skipped_plus = false;
+-
+-        let mut intermediate = [Vec::new(), Vec::new(), Vec::new()];
++        let mut new_line = true;
++        let mut reading_plus = false;
++        let mut quality_bases = 0;
++        let mut ident = Vec::new();
++        let mut sequence = Vec::new();
+ 
+         self.lines_reader.process_lines(
+             source,
+             |line: &[u8], partial, finished| {
+-                if unlikely(finished) {
++                if unlikely(finished)
++                    && (state != QUAL_STATE || reading_plus || quality_bases != sequence.len())
++                {
+                     return;
+                 }
+ 
+-                if state == QUAL_STATE {
+-                    if !skipped_plus {
+-                        if !partial {
+-                            skipped_plus = true;
+-                        }
+-                        return;
+-                    }
+-
+-                    // if get_quality {
+-                    //     intermediate[state].extend_from_slice(line);
+-                    // }
+-
++                if state == IDENT_STATE {
++                    ident.extend_from_slice(line);
+                     if !partial {
+-                        Self::normalize_sequence(&mut intermediate[SEQ_STATE]);
++                        state = SEQ_STATE;
++                    }
++                } else if state == SEQ_STATE {
++                    if new_line && line.first() == Some(&b'+') {
++                        state = QUAL_STATE;
++                        reading_plus = partial;
++                    } else {
++                        sequence.extend_from_slice(line);
++                    }
++                } else if reading_plus {
++                    reading_plus = partial;
++                } else {
++                    // Wrapped FASTQ quality lines can start with '@' or '+'.
++                    quality_bases += line.len();
++                    if !partial && quality_bases >= sequence.len() {
++                        let normalized = Self::normalize_sequence(&mut sequence);
+                         func(DnaSequence {
+-                            ident_data: &intermediate[IDENT_STATE],
+-                            seq: &intermediate[SEQ_STATE],
+-                            // qual: if get_quality {
+-                            //     Some(&intermediate[QUAL_STATE])
+-                            // } else {
+-                            //     None
+-                            // },
++                            ident_data: &ident,
++                            seq: normalized,
+                             format: DnaSequencesFileType::FASTQ,
+                         });
+-
+-                        intermediate[IDENT_STATE].clear();
+-                        intermediate[SEQ_STATE].clear();
+-                        intermediate[QUAL_STATE].clear();
+-
+-                        skipped_plus = false;
++                        ident.clear();
++                        sequence.clear();
++                        quality_bases = 0;
++                        state = IDENT_STATE;
+                     }
+-                } else {
+-                    intermediate[state].extend_from_slice(line);
+-                }
+-
+-                if !partial {
+-                    state = (state + 1) % 3;
+                 }
++                new_line = !partial;
+             },
+             remove_file,
+         );
+--- a/crates/assembler_pipeline/src/extend_unitigs.rs
++++ b/crates/assembler_pipeline/src/extend_unitigs.rs
+@@ -565,8 +565,10 @@
+         let queued_buckets = Mutex::new(subpartitions.finalize_single());
+ 
+         let mut subloop_index = 1;
++        let mut rounds_without_joins = 0;
+         loop {
+             let has_joinable_unitigs = AtomicBool::new(false);
++            let made_join = AtomicBool::new(false);
+ 
+             global_data.subpartitions_count = subpartitions_count;
+             // Read the subpartitioned unitigs
+@@ -759,6 +761,7 @@
+                                         });
+                                     }
+                                     Entry::Occupied(entry) => {
++                                        made_join.store(true, Ordering::Relaxed);
+                                         // Join the reads
+ 
+                                         let other_read = &reads_vec[*entry.get()];
+@@ -971,6 +974,19 @@
+                 break;
+             }
+ 
++            if config::export_edge_weights() {
++                // Some symmetric endings are requeued indefinitely by GGCAT.
++                if made_join.into_inner() {
++                    rounds_without_joins = 0;
++                } else {
++                    rounds_without_joins += 1;
++                    if rounds_without_joins == 128 {
++                        eprintln!("Klong edge export stopped: unitig joins made no progress");
++                        std::process::exit(75);
++                    }
++                }
++            }
++
+             let next_subpartitions = subpartitions_next.finalize_single();
+ 
+             let next_subpartitions_size = next_subpartitions
+--- /dev/null
++++ b/crates/config/src/palindrome_weights.rs
+@@ -0,0 +1,48 @@
++use std::collections::HashMap;
++use std::sync::{LazyLock, RwLock};
++
++pub type Counts = HashMap<Box<[u8]>, u16>;
++
++static COUNTS: LazyLock<RwLock<Counts>> = LazyLock::new(|| RwLock::new(Counts::new()));
++
++const COMPLEMENT: [u8; 256] = {
++    let mut table = [0; 256];
++    table[b'A' as usize] = b'T';
++    table[b'C' as usize] = b'G';
++    table[b'G' as usize] = b'C';
++    table[b'T' as usize] = b'A';
++    table
++};
++
++/// A split can put both copies of a palindromic window on the same side of a
++/// canonical super-kmer. Count these windows before splitting the original read.
++pub fn count_read(counts: &mut Counts, sequence: &[u8], k: usize) {
++    if k % 2 != 0 {
++        return;
++    }
++    let half = k / 2;
++    for window in sequence.windows(k) {
++        if (0..half).rev().all(|i| window[i] == COMPLEMENT[window[k - 1 - i] as usize]) {
++            if let Some(count) = counts.get_mut(window) {
++                *count = count.saturating_add(1);
++            } else {
++                counts.insert(window.into(), 1);
++            }
++        }
++    }
++}
++
++pub fn merge(counts: Counts) {
++    if counts.is_empty() {
++        return;
++    }
++    let mut total = COUNTS.write().unwrap();
++    for (window, count) in counts {
++        let entry = total.entry(window).or_default();
++        *entry = entry.saturating_add(count);
++    }
++}
++
++pub fn get(window: &[u8]) -> u16 {
++    *COUNTS.read().unwrap().get(window).expect("palindromic edge missing from input")
++}
