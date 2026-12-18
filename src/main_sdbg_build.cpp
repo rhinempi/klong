@@ -108,7 +108,6 @@ int main_read2sdbg(int argc, char **argv) {
                  "use moderate memory; "
                  "other: use all "
                  "available mem specified by '--host_mem'");
-  desc.AddOption("need_mercy", "", opt.need_mercy, "to add mercy edges.");
 
   try {
     desc.Parse(argc, argv);
@@ -181,12 +180,6 @@ int main_seq2sdbg(int argc, char **argv) {
       "input_prefix", "", opt.input_prefix,
       "files input_prefix.edges.* output by count module, can be gzip'ed.");
   desc.AddOption("output_prefix", "o", opt.output_prefix, "output prefix");
-  desc.AddOption("need_mercy", "", opt.need_mercy,
-                 "to add mercy edges. The file input_prefix.cand output by "
-                 "count module should exist.");
-  desc.AddOption("mercy_edge_prefix", "", opt.mercy_edge_prefix,
-                 "use count's solid edges and candidate reads for mercy rescue "
-                 "without adding the solid edges to the graph");
   desc.AddOption("mem_flag", "", opt.mem_flag,
                  "memory options. 0: minimize memory usage; 1: automatically "
                  "use moderate memory; "
@@ -203,10 +196,6 @@ int main_seq2sdbg(int argc, char **argv) {
 
     if (!opt.contig_weights.empty() && opt.contig.empty()) {
       throw std::logic_error("--contig-weights requires --contig");
-    }
-
-    if (opt.need_mercy && (opt.input_prefix.empty() || !opt.mercy_edge_prefix.empty())) {
-      throw std::logic_error("--need_mercy requires --input_prefix and cannot be combined with --mercy_edge_prefix");
     }
 
     if (opt.n_threads == 0) {

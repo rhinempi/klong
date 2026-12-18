@@ -27,6 +27,11 @@ jobs:
           versionSpec: '$(python.version)'
           addToPath: true
       - script: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates patch zlib1g-dev libbz2-dev
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.94.0
+          export PATH="$HOME/.cargo/bin:$PATH"
           mkdir build
           cd build
           cmake -DCMAKE_BUILD_TYPE=$(build.type) -DSANITIZER=$(sanitizer) -DSTATIC_BUILD=$(static) ..
@@ -49,7 +54,7 @@ jobs:
       - script: |
           mkdir build
           cd build
-          CC=gcc-9 CXX=g++-9 cmake ..
+          CC=gcc-9 CXX=g++-9 cmake -DBUNDLED_GGCAT=OFF ..
           make simple_test -j `sysctl -n hw.physicalcpu`
         displayName: 'build and test'
 
@@ -69,6 +74,11 @@ jobs:
       vmImage: 'Ubuntu-16.04'
     steps:
       - script: |
+          sudo apt-get update
+          sudo apt-get install -y curl ca-certificates patch zlib1g-dev libbz2-dev
+          curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs
+          sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.94.0
+          export PATH="$HOME/.cargo/bin:$PATH"
           mkdir build
           cd build
           cmake -DCMAKE_BUILD_TYPE=$(build.type) -DSANITIZER=$(sanitizer) -DCOVERAGE=$(coverage) ..
@@ -79,7 +89,7 @@ jobs:
       - script: |
           curl -o- ftp://ftp.sra.ebi.ac.uk/vol1/fastq/SRR752/007/SRR7521507/SRR7521507_1.fastq.gz | gzip -cd | head -4000000 | gzip -1 > 1.fq.gz
           curl -o- ftp://ftp.sra.ebi.ac.uk/vol1/fastq/SRR752/007/SRR7521507/SRR7521507_2.fastq.gz | gzip -cd | head -4000000 | gzip -1 > 2.fq.gz
-          megahit --presets meta-large -1 1.fq.gz -2 2.fq.gz -m5e9 --verbose
+          klong --presets 2 -1 1.fq.gz -2 2.fq.gz -m5e9 --verbose
         displayName: 'assemble'
       - script: |
           if [ $(coverage) = 'ON' ]; then

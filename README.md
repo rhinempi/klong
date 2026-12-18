@@ -1,56 +1,23 @@
-MEGAHIT
-=======
+# Klong
 
-[![BioConda Install](https://img.shields.io/conda/dn/bioconda/megahit.svg?style=flat-square&label=BioConda%20install)](https://anaconda.org/bioconda/megahit)
-[![Downloads](https://img.shields.io/github/downloads/voutcn/megahit/total?style=flat-square)](https://github.com/voutcn/megahit/releases)
-[![Build Status](https://img.shields.io/travis/voutcn/megahit?style=flat-square)](https://travis-ci.org/voutcn/megahit)
-[![codecov](https://img.shields.io/codecov/c/github/voutcn/megahit?style=flat-square)](https://codecov.io/gh/voutcn/megahit)
+Klong is a native short-read assembler built on [MEGAHIT](https://github.com/voutcn/megahit).
+It uses MEGAHIT's succinct de Bruijn graph (SdBG) assembly core and iterative
+edge extraction, with GGCAT for initial read counting and compaction. Klong adds phased reduction, extension, and flanking
+to the native workflow. It maps reads to contig ends to build consensus extensions
+and includes optimizations for edge deduplication, reduction, and graph cleaning.
 
-MEGAHIT is an ultra-fast and memory-efficient NGS assembler. It is optimized for metagenomes, but also works well on generic single genome assembly (small or mammalian size) and single-cell assembly.
+[Native workflow and options](docs/native-executable.md) ·
+[Contig-end consensus](docs/contig-end-consensus.md) ·
+[Migration and test plan](docs/klong-migration.md)
 
-This fork builds a **native single-file `megahit` executable** with a C++ workflow
-driver and linked assembly core. Python is not required to build or run it.
-See [native executable details](docs/native-executable.md) for dependencies,
-compression, checkpoints, and migration from the historical Python driver.
+## Build from source
 
-Installation
----------------
+### Prerequisites
 
-### Conda
-```sh
-conda install -c bioconda megahit
-```
+-   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, C/C++11 compilers with OpenMP, Rust/Cargo 1.94 or newer, and `patch`.
+-   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2). FLASH, Minimap2, the GGCAT helper, and optional pigz are built with Klong. Python is only needed for the optional regression-test harness.
 
-### Guix
-```sh
-guix install megahit
-```
-
-### Pre-built binaries for x86_64 Linux
-
-```sh
-wget https://github.com/voutcn/megahit/releases/download/v1.2.9/MEGAHIT-1.2.9-Linux-x86_64-static.tar.gz
-tar zvxf MEGAHIT-1.2.9-Linux-x86_64-static.tar.gz
-cd MEGAHIT-1.2.9-Linux-x86_64-static/bin/
-./megahit --test  # run on a toy dataset
-./megahit -1 MY_PE_READ_1.fq.gz -2 MY_PE_READ_2.fq.gz -o MY_OUTPUT_DIR
-```
-
-### Pre-built docker image
-``` sh
-# in the directory with the input reads
-docker run -v $(pwd):/workspace -w /workspace --user $(id -u):$(id -g) vout/megahit \
-  -1 MY_PE_READ_1.fq.gz -2 MY_PE_READ_2.fq.gz -o MY_OUTPUT_DIR
-```
-
-### Building from source
-
-#### Prerequisites
-
--   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, C/C++11 compilers with OpenMP, Rust/Cargo 1.94, and `patch`.
--   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2). FLASH, Minimap2, and optional pigz are bundled. Python is only needed for the optional regression-test harness.
-
-On Ubuntu/Debian, install the prerequisites with:
+Install Rust with Cargo, then install the system packages on Ubuntu/Debian.
 
 ```sh
 sudo apt-get update
@@ -65,7 +32,7 @@ mkdir -p build
 cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 cmake --build . -- -j4
-./megahit --version
+./klong --version
 # Optional toy-data validation:
 cmake --build . --target simple_test
 # Optional installation to a user-owned directory:
@@ -73,55 +40,59 @@ cmake --build . --target simple_test
 # cmake --build . --target install
 ```
 
-The executable is `build/megahit`, with the patched GGCAT helper embedded.
-GGCAT is the default initial read counter. Use `--count-backend legacy` for the
-original counter, or `-DBUNDLED_GGCAT=OFF` for a build without Rust.
+The executable is `build/klong`, with the patched GGCAT helper embedded.
+Cargo fetches the locked GGCAT dependencies on the first build.
+Use `-DBUNDLED_GGCAT=OFF` for a legacy-only build without Rust.
 
 Pigz is compiled and embedded by default;
 if its optional build fails, the executable still builds and uses native zlib gzip.
 The build commands above and pigz helper also work with CMake older than 3.13.
 No submodule initialization or separate FLASH, Minimap2, or pigz installation is needed.
 
-Usage
------
+### Local container build
 
-### Basic usage
 ```sh
-megahit -1 pe_1.fq -2 pe_2.fq -o out  # 1 paired-end library
-megahit --12 interleaved.fq -o out # one paired & interleaved paired-end library
-megahit -1 a1.fq,b1.fq,c1.fq -2 a2.fq,b2.fq,c2.fq -r se1.fq,se2.fq -o out # 3 paired-end libraries + 2 SE libraries
-megahit contig2fastg 119 out/intermediate_contigs/flanking/k119.contigs.fa > k119.fastg
+docker build -t klong .
+docker run --rm klong --test
 ```
-The contigs can be found `final.contigs.fa` in the output directory.
 
-### Advanced usage
-- Merged FASTA compression uses bundled C pigz with `-t` compression threads and gzip level 1. Pigz source is vendored in `src/pigz` and built/embedded automatically; no system installation is needed. If its optional build fails, or `-DBUNDLED_PIGZ=OFF` is set, MEGAHIT still builds and uses native C zlib gzip. `-t 1` also uses zlib. System PATH is not searched. FASTA formatting streams without an uncompressed intermediate file; backend, thread count, and conversion time are logged. See [pigz build details](src/pigz/INTEGRATION.md).
-- Native reduction first counts and reduces edges in ascending k order without assembly. It then assembles the largest k from counted edges and works down, combining each smaller k's reduced edges with the preceding larger-k contigs in the SdBG. No intermediate edge merge or consensus is run during reduction. See [native workflow details](docs/native-executable.md).
-- String k-mer/edge reports are disabled in the launcher, including resumed runs. Binary `.edges.*` shards and required `.edges.info` metadata are retained. Reduction does not allocate its diagnostic origin hash map, decode longer edges for provenance, or collect report buffers/counters. Native debugging remains opt-in with `prefixbf --human_readable 1` or `MEGAHIT_HUMAN_READABLE_OUTPUT=1` for core edge writers.
-- Paired FASTQ inputs run through bundled [FLASH](https://github.com/ebiggers/flash) before binary-library construction by default. `reads.lib.bin` uses merged reads plus both unmerged mate outputs as single-end sequences; successfully merged pairs are not counted again as original mates. Consensus mapping uses the same merged/unmerged exports. Files are kept in `OUT_DIR/tmp/flash/`, with nonempty inputs listed in `assembly_inputs.json`. Supports `-1`/`-2`, `--12`, gzip, and bzip2 inputs. Use `--no-merge-pairs` for original mate-based input, including paired FASTA. See [integration details](src/flash/INTEGRATION.md).
-- The default schedule assembles reduction k61, runs cut-out extension at k21, k31, and k41, then flanks at k81, k101, k121, and k141. The default k81 graph seeds flanking without alignment or consensus. Subsequent flanking rounds through k100 use Minimap2 consensus; targets above k100 use local graph assembly from the binary reads and iterative read edges. All three phase lists are configurable; see [native workflow options](docs/native-executable.md#workflow-and-resume) and [consensus details](docs/contig-end-consensus.md).
-- `tmp/k21/k21.contig_ends.fa` contains the first and last 290 bases of each contig at the default reduction handoff. Names end in `|start` or `|end`, with 1-based inclusive source coordinates. Contigs shorter than 580 bases retain their complete sequence and original header; exactly 580 bases are split. Ending fragments keep their original orientation. These intermediate end files are not graph inputs themselves; only extended consensus records are published as local-contig inputs. End FASTA, extended FASTA/info, and mapping results survive normal temporary-file cleanup.
-- `--kmin-1pass`: if sequencing depth is low and too much memory used when build the graph of k_min
-- `--presets meta-large`: if the metagenome is complex (i.e., bio-diversity is high, for example soil metagenomes)
-- `--cleaning-rounds 1 --disconnect-ratio 0`: get less pruned assembly (usually shorter contigs)
-- `--continue -o out`: resume an interrupted job from `out`
+## Usage
 
-To see the full manual, run `megahit` without parameters or with `-h`.
+```sh
+klong -1 reads_1.fq.gz -2 reads_2.fq.gz --presets 1 -o out
+klong --12 interleaved.fq.gz -o out-interleaved
+klong -r reads.fq.gz -o out-single
+klong --continue -o out
+```
 
-Also, our [wiki](https://github.com/voutcn/megahit/wiki) may be helpful.
+The assembly is written to `final.contigs.fa` in the output directory, which
+defaults to `./klong_out`.
+Use `klong --help` for option details. Use `--keep-tmp-files` to retain
+the intermediate graphs, mappings, and consensus files for inspection.
 
-### Examples
+- `--presets 1` selects the normal k-mer schedule. Preset 2 is the default
+  schedule and suits large or complex datasets. Preset 3 uses a shorter
+  schedule for reads under 100 nt.
+- Initial counting defaults to GGCAT. Use `--count-backend legacy` to select the original counter.
+- Lighter correction is opt-in with every preset. Use `--lighter` to
+  enable it with default parameters `-K 17 5000000`.
+- Paired FASTQ libraries are merged with bundled FLASH by default. Both
+  the merged reads and the unmerged mates feed the binary library and
+  consensus mapping. Use `--no-merge-pairs` for paired FASTA.
+- Core utilities are available as subcommands, including `klong minimap2`,
+  `klong flash`, and `klong contig2fastg`. Edge reports are opt-in through
+  `prefixbf --human_readable 1` or `KLONG_HUMAN_READABLE_OUTPUT=1` for direct
+  core edge writers.
 
-There is an example of a real assembly on this [wiki page](https://github.com/voutcn/megahit/wiki/An-example-of-real-assembly) 
-and its corresponding [interactive Jupyter notebook](https://biotutorials.org/megahit). Contributed by Noah Lebovic (@lebovic).
+## Upstream attribution
 
-Publications
-------------
+Klong is derived from MEGAHIT. The upstream implementation and assembly
+methods are described in the following publications.
 
 -   Li, D., Liu, C-M., Luo, R., Sadakane, K., and Lam, T-W., (2015) MEGAHIT: An ultra-fast single-node solution for large and complex metagenomics assembly via succinct de Bruijn graph. *Bioinformatics*, doi: 10.1093/bioinformatics/btv033 \[PMID: [25609793](http://www.ncbi.nlm.nih.gov/pubmed/25609793)\].
 -   Li, D., Luo, R., Liu, C.M., Leung, C.M., Ting, H.F., Sadakane, K., Yamashita, H. and Lam, T.W., 2016. MEGAHIT v1.0: A Fast and Scalable Metagenome Assembler driven by Advanced Methodologies and Community Practices. Methods.
 
-License
--------
+## License
 
-This project is licensed under the GPLv3 License - see the [LICENSE](LICENSE) file for details
+Klong is distributed under the GNU General Public License, version 3.
+See [LICENSE](LICENSE). Bundled dependencies retain their license notices.

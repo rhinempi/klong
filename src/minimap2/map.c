@@ -642,6 +642,8 @@ static void *worker_pipeline(void *shared, int step, void *in)
 							continue;
 						if ((p->opt->flag & MM_F_NO_PRINT_2ND) && r->id != r->parent)
 							continue;
+						if (p->opt->sam_used_refs)
+							p->opt->sam_used_refs[r->rid / 8] |= 1U << (r->rid % 8);
 						if (p->opt->flag & MM_F_OUT_SAM)
 							mm_write_sam3(&p->str, mi, t, i - seg_st, j, s->n_seg[k], &s->n_reg[seg_st], (const mm_reg1_t*const*)&s->reg[seg_st], km, p->opt->flag, s->rep_len[i]);
 						else

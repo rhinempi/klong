@@ -30,10 +30,10 @@ a later unrelated cleaning routine to apply.
 Preserve the pre-change development core, then build the new one:
 
 ```sh
-cp build/megahit_core /tmp/megahit-assembly-before
-cmake --build build --target megahit_core megahit -- -j4
-MEGAHIT_TEST_CORE="$PWD/build/megahit_core" \
-MEGAHIT_TEST_ASSEMBLY_BASELINE=/tmp/megahit-assembly-before \
+cp build/klong_core /tmp/klong-assembly-before
+cmake --build build --target klong_core klong -- -j4
+MEGAHIT_TEST_CORE="$PWD/build/klong_core" \
+MEGAHIT_TEST_ASSEMBLY_BASELINE=/tmp/klong-assembly-before \
   python3 -m unittest discover -s tests -p test_assembly_optimizations.py -v
 ```
 
@@ -48,7 +48,7 @@ normalized for comparison.
 
 ```sh
 python3 tests/benchmark_assembly.py \
-  --before /tmp/megahit-assembly-before --after build/megahit_core \
+  --before /tmp/klong-assembly-before --after build/klong_core \
   --graph SAVED_GRAPH_PREFIX --work-dir comparison-output \
   --profile reduction --threads 8 --repeats 1
 ```

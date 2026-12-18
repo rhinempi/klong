@@ -27,13 +27,13 @@ def fasta(path):
     return dict(zip(lines[::2], lines[1::2]))
 
 
-@unittest.skipUnless(NATIVE, 'set MEGAHIT_TEST_NATIVE to the native megahit executable')
+@unittest.skipUnless(NATIVE, 'set MEGAHIT_TEST_NATIVE to the native klong executable')
 class NativeWorkflowTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.workspace = tempfile.TemporaryDirectory(prefix='native workflow ')
         cls.root = Path(cls.workspace.name)
-        cls.binary = cls.root / 'megahit'
+        cls.binary = cls.root / 'klong'
         shutil.copy2(NATIVE, cls.binary)
         cls.environment = os.environ.copy()
         cls.environment['PATH'] = ''
@@ -58,20 +58,21 @@ class NativeWorkflowTest(unittest.TestCase):
     def tearDownClass(cls):
         cls.workspace.cleanup()
 
-    def invoke(self, arguments, check=True, binary=None):
+    def invoke(self, arguments, check=True, binary=None, env=None):
         return subprocess.run([str(binary or self.binary)] + list(map(str, arguments)),
-                              env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              env=self.environment if env is None else env,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                               text=True, check=check, timeout=120)
 
     def assemble(self, label, extra=(), binary=None, reads=None, keep=True, k_list='21,39,59,79',
-                 explicit_merge=True, lighter=False):
+                 explicit_merge=True, lighter=False, env=None):
         output = self.root / label
         inputs = reads or ['-1', self.first, '-2', self.second]
         self.invoke(inputs + (['--keep-tmp-files'] if keep else []) +
                     (['--k-list', k_list] if k_list else []) + (['--merge-pairs'] if explicit_merge else []) +
-                    ([] if lighter else ['--no-lighter']) + [
+                    (['--lighter'] if lighter else []) + [
                               '--min-contig-len', '80', '-t', '2', '-m', '200000000',
-                              '-o', output] + list(extra), binary=binary)
+                              '-o', output] + list(extra), binary=binary, env=env)
         return output
 
     def test_native_elf_and_direct_core_dispatch(self):
@@ -80,10 +81,32 @@ class NativeWorkflowTest(unittest.TestCase):
         info = json.loads(self.invoke(['--native-info']).stdout)
         self.assertFalse(info['python_required'])
         self.assertTrue(info['core_linked'])
-        self.assertIn('native', self.invoke(['--version']).stdout)
+        self.assertRegex(self.invoke(['--version']).stdout, r'^Klong .* \(native\)')
+        help_text = self.invoke(['--help']).stdout
+        self.assertIn('Usage: klong ', help_text)
+        self.assertIn('./klong_out', help_text)
         self.assertEqual(self.invoke(['--core', 'kmax']).stdout.strip(), '255')
         self.assertIn('FLASH', self.invoke(['flash', '--version']).stdout)
         self.assertTrue(self.invoke(['minimap2', '--version']).stdout.strip())
+
+    def test_resume_uses_saved_bundled_fixture_paths(self):
+        output = self.root / 'bundled test output'
+        self.invoke(['--test', '--keep-tmp-files', '--k-list', '21',
+                     '-t', '2', '-m', '200000000', '-o', output])
+        options_path = output / 'options.json'
+        before = json.loads(options_path.read_text())['input_signatures']
+        contigs = (output / 'final.contigs.fa').read_bytes()
+
+        install = self.root / 'installed klong'
+        binary = install / 'bin/klong'
+        binary.parent.mkdir(parents=True)
+        shutil.copy2(self.binary, binary)
+        fixture_path = Path(__file__).resolve().parents[1] / 'test_data'
+        shutil.copytree(fixture_path, install / 'share/klong/test_data')
+
+        self.invoke(['--continue', '-o', output], binary=binary)
+        self.assertEqual(json.loads(options_path.read_text())['input_signatures'], before)
+        self.assertEqual((output / 'final.contigs.fa').read_bytes(), contigs)
 
     def test_native_gzip_bzip2_and_concatenated_inputs(self):
         for extension, encoder in [('gz', gzip.compress), ('bz2', bz2.compress)]:
@@ -97,7 +120,9 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertNotEqual(self.invoke(['--native-decompress', corrupt, self.root / 'bad'], check=False).returncode, 0)
 
     def test_paired_workflow_without_python_and_resume(self):
-        output = self.assemble('paired output')
+        env = dict(self.environment, KLONG_HUMAN_READABLE_OUTPUT='1', MEGAHIT_HUMAN_READABLE_OUTPUT='1')
+        output = self.assemble('paired output', env=env)
+        self.assertFalse(list((output / 'tmp').rglob('*.edges.*.txt')))
         self.assertTrue((output / 'done').exists())
         options = json.loads((output / 'options.json').read_text())
         self.assertEqual(options['workflow_driver'], 'native-cpp-v1')
@@ -149,17 +174,39 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('Reuse native checkpoint', (output / 'log').read_text())
         self.invoke(['--continue', '-o', output])
 
-    def test_interleaved_gzip_workflow_and_cleanup(self):
-        interleaved = self.root / 'interleaved.fq.gz'
-        with gzip.open(interleaved, 'wt') as output:
-            output.write(fastq([record for pair in zip(self.left, self.right) for record in pair]))
-        output = self.assemble('interleaved', reads=['--12', interleaved])
-        self.assertEqual(collections.Counter(fasta(output / 'tmp/flash/library.0.merged.fa.gz').values()),
-                         collections.Counter(self.merged))
+    def test_compressed_interleaved_flash_workflow(self):
+        content = fastq(record for pair in zip(self.left, self.right) for record in pair)
+        expected = collections.Counter(self.merged)
+        for suffix, compress in [('gz', gzip.compress), ('bz2', bz2.compress)]:
+            with self.subTest(suffix=suffix):
+                interleaved = self.root / ('interleaved.fq.' + suffix)
+                interleaved.write_bytes(compress(content.encode()))
+                output = self.assemble('interleaved ' + suffix, reads=['--12', interleaved])
+                exports = output / 'tmp/flash'
+                self.assertEqual(collections.Counter(fasta(exports / 'library.0.merged.fa.gz').values()), expected)
+                self.assertEqual(collections.Counter(binary_sequences(output / 'tmp/reads.lib.bin')), expected)
+                self.invoke(['--continue', '-o', output])
+
+    def test_flash_resume_rebuilds_missing_export_without_duplicate_reads(self):
+        output = self.assemble('missing merged export', k_list='61,79')
+        merged = output / 'tmp/flash/library.0.merged.fa.gz'
+        merged.unlink()
+        (output / 'done').unlink()
+        resumed = self.invoke(['--continue', '-o', output])
+        self.assertIn('Resume at native stage: flash-assembly-inputs-v2', resumed.stderr)
+        self.assertTrue(merged.is_file())
         self.assertEqual(collections.Counter(binary_sequences(output / 'tmp/reads.lib.bin')),
                          collections.Counter(self.merged))
-        # Completed-run continuation does not attempt to rebuild removed scratch.
-        self.invoke(['--continue', '-o', output])
+
+    def test_flash_rejects_unequal_paired_read_counts(self):
+        right = self.root / 'shortened mate.fq'
+        right.write_text(fastq(self.right[:-1]))
+        output = self.root / 'unequal mates'
+        result = self.invoke(['-1', self.first, '-2', right, '--no-lighter', '-t', 2, '-o', output], check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse((output / 'done').exists())
+        for name in ('merged.json', 'assembly_inputs.json'):
+            self.assertFalse((output / 'tmp/flash' / name).exists())
 
     def test_flash_preprocessing_is_enabled_by_default(self):
         output = self.assemble('default flash preprocessing', explicit_merge=False)
@@ -263,8 +310,8 @@ class NativeWorkflowTest(unittest.TestCase):
                                extra=['-t', 4])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['lighter'])
-        self.assertEqual(options['lighter_alpha'], 0.007)
-        self.assertTrue(options['lighter_auto_genome'])
+        self.assertEqual(options['lighter_alpha'], 0)
+        self.assertFalse(options['lighter_auto_genome'])
         corrected = output / 'tmp/lighter'
         paths = [[corrected / 'library.0.read.0.cor.fq.gz', corrected / 'library.0.read.1.cor.fq'],
                  [corrected / 'library.1.read.0.cor.fq']]
@@ -285,14 +332,11 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(len(merges), 2)
         self.assertLess(commands.index(correction[-1]), commands.index(merges[0]))
         for args in correction:
-            self.assertEqual(args[args.index('-k') + 1:args.index('-k') + 4], ['17', 'auto', '0.007'])
+            self.assertEqual(args[2:5], ['-K', '17', '5000000'])
             self.assertGreaterEqual(int(args[args.index('-t') + 1]), 2)
-        bases = [sum(len(seq) for _, seq in records) for records in (self.left + self.right, pair_order)]
-        for i, count in enumerate(bases):
+        for i in range(2):
             correction_log = (corrected / f'library.{i}.lighter.log').read_text()
-            self.assertNotIn('Scanning the input files to infer alpha', correction_log)
-            self.assertIn(f'Automatic genome size: {(count + 999) // 1000} bp from {count} read bases at 1000x',
-                          correction_log)
+            self.assertIn('Scanning the input files to infer alpha', correction_log)
             self.assertIn('Finish storing trusted kmers', correction_log)
         self.assertEqual([args.count('-r') for args in correction], [2, 1])
         if options['num_cpu_threads'] == 4:
@@ -300,9 +344,23 @@ class NativeWorkflowTest(unittest.TestCase):
         for args, inputs in zip(merges, paths):
             self.assertEqual(args[-len(inputs):], list(map(str, inputs)))
         self.assertTrue(fasta(output / 'final.contigs.fa'))
+        self.invoke(['--continue', '-o', output, '-k', 17, 'auto', 0.007])
+        fixed_alpha_log = log_path.read_text()
+        self.assertIn('"-k","17","auto","0.007"', fixed_alpha_log[len(log):])
+        bases = [sum(len(seq) for _, seq in records) for records in (self.left + self.right, pair_order)]
+        for i, count in enumerate(bases):
+            correction_log = (corrected / f'library.{i}.lighter.log').read_text()
+            self.assertNotIn('Scanning the input files to infer alpha', correction_log)
+            self.assertIn(f'Automatic genome size: {(count + 999) // 1000} bp from {count} read bases at 1000x',
+                          correction_log)
+        self.invoke(['--continue', '-o', output])
+        options = json.loads((output / 'options.json').read_text())
+        self.assertTrue(options['lighter'])
+        self.assertEqual(options['lighter_alpha'], 0.007)
+        self.assertTrue(options['lighter_auto_genome'])
         self.invoke(['--continue', '-o', output, '-k', 19, 750000, 0.28])
         updated_log = log_path.read_text()
-        resumed = updated_log[len(log):]
+        resumed = updated_log[len(fixed_alpha_log):]
         self.assertIn('"-k","19","750000","0.28"', resumed)
         for i in range(2):
             self.assertNotIn('Automatic genome size:', (corrected / f'library.{i}.lighter.log').read_text())
@@ -329,7 +387,7 @@ class NativeWorkflowTest(unittest.TestCase):
         source = self.root / 'lighter invalid.fq'
         source.write_text('@truncated\nACGT\n+\n')
         output = self.root / 'lighter failure'
-        result = self.invoke(['--12', source, '-t', 1, '-o', output], check=False)
+        result = self.invoke(['--12', source, '--lighter', '-t', 1, '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('invalid or oversized four-line FASTQ', (output / 'tmp/lighter/library.0.lighter.log').read_text())
         self.assertIn('with Lighter (2 threads)', (output / 'log').read_text())
@@ -470,31 +528,70 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertNotIn('Merge k =', (output / 'log').read_text())
         self.assertTrue((output / 'done').exists())
 
-    def test_mercy_is_opt_in_and_first_flanking_only(self):
-        # Matching k values used to enable mercy during single-k reduction.
-        lists = ['--reduction-k-list', '21', '--flanking-k-list', '21,31']
-        extension = ['--extension-k-list', '21,29']
-        for label, flags, enabled in (
-                ('default', extension, False),
-                ('plain flanking', ['--mercy'], True),
-                ('cut-out extension', extension + ['--mercy'], True),
-                ('min count one', extension + ['--mercy', '--min-count', '1'], False)):
+    def test_mercy_flags_and_candidate_files_are_gone(self):
+        for flag in ('--mercy', '--no-mercy'):
+            result = self.invoke([flag], check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn(flag, result.stderr)
+        histograms = {}
+        for label, flags in [('counted', []), ('one pass', ['--kmin-1pass'])]:
             with self.subTest(label=label):
-                output = self.assemble('mercy ' + label, extra=lists + flags, k_list=None)
-                self.assertEqual(json.loads((output / 'options.json').read_text())['no_mercy'], not enabled)
-                log = (output / 'log').read_text()
-                self.assertEqual(log.count('Adding mercy edges...'), int(enabled))
-                self.assertNotIn('--need_mercy', log)
-                commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
-                            if 'command ' in line and '["--core","seq2sdbg"' in line and
-                            '"--mercy_edge_prefix"' in line]
-                self.assertEqual(len(commands), int(enabled))
-                if enabled:
-                    command = commands[0]
-                    self.assertEqual(command[command.index('--mercy_edge_prefix') + 1],
-                                     str(output / 'tmp/flanking/k21/21.mercy'))
-                    self.assertNotIn('--input_prefix', command)
-                    self.assertTrue((output / 'tmp/flanking/k21/21.mercy.cand').exists())
+                output = self.assemble('no candidate files ' + label,
+                                       extra=['--count-backend', 'legacy'] + flags, k_list='61,79')
+                self.assertFalse(list((output / 'tmp').rglob('*.cand')))
+                self.assertFalse(list((output / 'tmp').rglob('*.mercy_cand.*')))
+                if flags:
+                    self.assertIn('Build first graph in one pass', (output / 'log').read_text())
+                self.assertTrue((output / 'done').exists())
+                histograms[label] = (output / 'tmp/k61/61.counting').read_bytes()
+        self.assertEqual(histograms['one pass'], histograms['counted'])
+
+    def test_resume_rebuilds_graphs_affected_by_legacy_mercy(self):
+        shared = ['--k-list', '61,79']
+        phased = ['--reduction-k-list', '21', '--flanking-k-list', '31,41']
+        matching = ['--reduction-k-list', '21', '--flanking-k-list', '21,31']
+        for label, flags, expected in (
+                ('shared counted', shared, 'Resume at native stage: sequence-graph-k61'),
+                ('shared one pass', shared + ['--kmin-1pass'], 'Resume at native stage: first-one-pass'),
+                ('phased', phased, 'Reuse native checkpoint: sequence-graph-k21'),
+                ('matched legacy graph', matching, 'Resume at native stage: sequence-graph-k21'),
+                ('matched clean graph', matching, 'Reuse native checkpoint: sequence-graph-k21')):
+            with self.subTest(label=label):
+                output = self.assemble('legacy mercy ' + label, extra=flags, k_list=None)
+                options_path = output / 'options.json'
+                checkpoint_path = output / 'checkpoints.native.json'
+                final = output / 'final.contigs.fa'
+                original = collections.Counter(fasta(final).values())
+                options = json.loads(options_path.read_text())
+                options['no_mercy'] = False
+                options_path.write_text(json.dumps(options))
+                checkpoints = json.loads(checkpoint_path.read_text())
+                checkpoints['flanking/mercy-read-count-k21'] = True
+                if label == 'matched clean graph':
+                    checkpoints['sequence-graph-no-mercy-k21'] = checkpoints.pop('sequence-graph-k21')
+                checkpoint_path.write_text(json.dumps(checkpoints))
+
+                result = self.invoke(['--continue', '-o', output])
+                self.assertIn(expected, result.stderr)
+                self.assertIn('Reuse native checkpoint: read-library', result.stderr)
+                if label == 'shared counted':
+                    self.assertIn('Reuse native checkpoint: count-k61', result.stderr)
+                if label in ('phased', 'matched clean graph'):
+                    self.assertIn('Resume at native stage: flanking/', result.stderr)
+                self.assertNotIn('no_mercy', json.loads(options_path.read_text()))
+                self.assertFalse(any('mercy' in key for key in json.loads(checkpoint_path.read_text())))
+                self.assertEqual(collections.Counter(fasta(final).values()), original)
+                self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
+
+    def test_resume_keeps_checkpoints_when_legacy_mercy_was_disabled(self):
+        output = self.assemble('legacy without mercy')
+        path = output / 'options.json'
+        options = json.loads(path.read_text())
+        options['no_mercy'] = True
+        path.write_text(json.dumps(options))
+        resumed = self.invoke(['--continue', '-o', output])
+        self.assertIn('Assembly already completed:', resumed.stderr)
+        self.assertNotIn('no_mercy', json.loads(path.read_text()))
 
     def test_exact_sort_dedup_integrates_with_native_workflow_and_resume(self):
         output = self.assemble('sort merge dedup', extra=['--merge-dedup', 'sort', '--merge-sort-memory', '0.125'])
@@ -531,6 +628,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(final.read_bytes(), before)
 
     def test_numbered_assembly_presets(self):
+        help_text = self.invoke(['--help']).stdout
         schedules = {
             '1': ([51], [61, 81, 101, 121, 141]),
             '2': ([61], [81, 101, 121, 141]),
@@ -541,15 +639,23 @@ class NativeWorkflowTest(unittest.TestCase):
                 output = self.assemble(f'numbered preset {preset}', k_list=None, extra=['--presets', preset])
                 options = json.loads((output / 'options.json').read_text())
                 self.assertEqual(options['presets'], preset)
+                self.assertFalse(options['lighter'])
+                self.assertFalse((output / 'tmp/lighter').exists())
                 self.assertEqual(options['reduction_k_list'], reduction)
                 self.assertEqual(options['extension_k_list'], [21, 31, 41])
                 self.assertEqual(options['flanking_k_list'], flanking)
+                displayed = re.search(
+                    rf'^      {preset}  .+\n         Reduction (\[.*?\]) +Extension (\[.*?\]) +Flanking (\[.*?\])$',
+                    help_text, flags=re.MULTILINE)
+                self.assertIsNotNone(displayed)
+                for phase, values in zip(('reduction', 'extension', 'flanking'), displayed.groups()):
+                    self.assertEqual(json.loads(values), options[f'{phase}_k_list'])
                 self.assertEqual(options['min_count'], 2)
                 self.assertFalse(options['auto_k'])
                 self.assertTrue((output / f'intermediate_contigs/flanking/k{flanking[-1]}.contigs.fa').exists())
 
     def test_numbered_preset_phase_overrides_on_continue(self):
-        output = self.assemble('override numbered preset', k_list=None, extra=['--preset', '2'])
+        output = self.assemble('override numbered preset', k_list=None, extra=['--presets', '2'])
         self.invoke(['--continue', '-o', output, '--extension-k-list', '21,31',
                      '--presets', '3', '--flanking-k-list', '63,83'])
         options = json.loads((output / 'options.json').read_text())
@@ -561,12 +667,25 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Numbered presets cannot be combined', result.stderr)
 
+    def test_removed_preset_spellings_are_rejected(self):
+        help_text = self.invoke(['--help']).stdout
+        self.assertEqual(len(re.findall(r'^  --presets\b', help_text, flags=re.MULTILINE)), 1)
+        for args, error in [
+                (['--preset', '1'], 'Unknown option: --preset'),
+                (['--presets', 'meta-sensitive'], '--presets must be 1, 2, or 3'),
+                (['--presets=meta-large'], '--presets must be 1, 2, or 3')]:
+            with self.subTest(args=args):
+                result = self.invoke(args, check=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(error, result.stderr)
+
     def test_default_phase_k_lists_and_resume(self):
         output = self.assemble('default phase lists', k_list=None)
         options = json.loads((output / 'options.json').read_text())
         self.assertEqual(options['reduction_k_list'], [61])
         self.assertEqual(options['extension_k_list'], [21, 31, 41])
         self.assertEqual(options['flanking_k_list'], [81, 101, 121, 141])
+        self.assertFalse(options['lighter'])
         self.assertNotIn('debug_first_flanking_consensus', options)
         self.assertFalse(options['no_debug_first_flanking_consensus'])
         self.assertFalse(options['reduction_end_anchors'])
@@ -1446,8 +1565,8 @@ class NativeWorkflowTest(unittest.TestCase):
         rng = random.Random(9183)
         sequences = {n: ''.join(rng.choice('ACGT') for _ in range(n)) for n in (289, 290, 291, 579, 580, 581)}
         source = output / 'intermediate_contigs/flanking/k21.contigs.fa'
-        source.write_text(''.join('>boundary_{} flag=0 multi=5 len={}\n{}\n'.format(n, n, seq)
-                                  for n, seq in sequences.items()))
+        source.write_text('\n'.join(f'>boundary_{n} flag=0 multi=5 len={n}\n{seq[:100]}\n{seq[100:]}'
+                                    for n, seq in sequences.items()))
         Path(str(source) + '.info').write_text('{} {}\n'.format(len(sequences), sum(sequences)))
         checkpoint = output / 'checkpoints.native.json'
         state = json.loads(checkpoint.read_text())
@@ -1466,6 +1585,43 @@ class NativeWorkflowTest(unittest.TestCase):
                 expected['boundary_' + str(n) + '|start'] = seq[:290]
                 expected['boundary_' + str(n) + '|end'] = seq[-290:]
         self.assertEqual(actual, expected)
+
+        reference = output / 'tmp/flanking/k21/k21.contig_ends.fa'
+        before = reference.read_bytes()
+        source.write_text('ACGT\n')
+        checkpoint.write_text(json.dumps({key: value for key, value in json.loads(checkpoint.read_text()).items()
+                                          if not key.startswith('flanking/consensus-local-')}))
+        (output / 'done').unlink()
+        failed = self.invoke(['--continue', '-o', output], check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('FASTA sequence without header', failed.stderr)
+        self.assertEqual(reference.read_bytes(), before)
+        self.assertFalse(Path(str(reference) + '.tmp').exists())
+
+    def test_contig_end_mapping_failure_preserves_resume_state(self):
+        output = self.assemble('blocked mapping', k_list=None, extra=[
+            '--reduction-k-list', '51', '--flanking-k-list', '21,31'])
+        mapping = output / 'tmp/flanking/k21/flank_mapping'
+        sam = mapping / 'reads.sam'
+        manifest = mapping / 'mapping.json'
+        blocker = mapping / 'reads.sam.tmp'
+        sam.unlink()
+        blocker.mkdir()
+        (output / 'done').unlink()
+        local = output / 'intermediate_contigs/flanking/k21.local.fa'
+        local.unlink()
+        failed = self.invoke(['--continue', '-o', output], check=False)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn('Map assembly reads to k = 21 contig ends', failed.stderr)
+        self.assertFalse(sam.exists())
+        self.assertFalse(manifest.exists())
+        self.assertFalse((output / 'done').exists())
+        if blocker.exists():
+            blocker.rmdir()
+        self.invoke(['--continue', '-o', output])
+        self.assertTrue(sam.is_file())
+        self.assertTrue(manifest.is_file())
+        self.assertTrue(local.is_file())
 
     def test_contig_end_reference_sort_is_stable_and_reuses_mapping(self):
         output = self.assemble('sorted ends', k_list=None, extra=[
@@ -1796,11 +1952,24 @@ class NativeWorkflowTest(unittest.TestCase):
 
     @unittest.skipUnless(ZLIB_ONLY, 'set MEGAHIT_TEST_NATIVE_ZLIB to test the no-pigz executable')
     def test_native_zlib_fallback(self):
-        binary = self.root / 'megahit-zlib'
+        binary = self.root / 'klong-zlib'
         shutil.copy2(ZLIB_ONLY, binary)
         self.assertFalse(json.loads(self.invoke(['--native-info'], binary=binary).stdout)['bundled_pigz'])
         output = self.assemble('zlib-only', binary=binary)
         self.assertIn('native C zlib', (output / 'log').read_text())
+        self.assertEqual(collections.Counter(fasta(output / 'tmp/flash/library.0.merged.fa.gz').values()),
+                         collections.Counter(self.merged))
+
+    def test_flash_unavailable_pigz_unpack_uses_zlib(self):
+        if not json.loads(self.invoke(['--native-info']).stdout)['bundled_pigz']:
+            self.skipTest('the binary has no bundled pigz to unpack')
+        output = self.root / 'unavailable pigz directory'
+        env = dict(self.environment, TMPDIR=str(self.root / 'missing parent'))
+        self.invoke(['-1', self.first, '-2', self.second, '--no-lighter', '--k-list', '61,79',
+                     '-t', 2, '-m', '200000000', '-o', output], env=env)
+        log = (output / 'log').read_text()
+        self.assertIn('Optional pigz unavailable:', log)
+        self.assertIn('native C zlib', log)
         self.assertEqual(collections.Counter(fasta(output / 'tmp/flash/library.0.merged.fa.gz').values()),
                          collections.Counter(self.merged))
 

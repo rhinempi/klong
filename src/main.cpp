@@ -35,6 +35,7 @@ extern "C" int main_flash(int argc, char **argv);
 int main_lighter(int argc, char **argv);
 extern "C" int main_minimap2(int argc, char **argv);
 int main_contig_end_consensus(int argc, char **argv);
+int main_reference_sort(int argc, char **argv);
 
 int main_pack_unitig_edges(int argc, char **argv);
 int main_kmer_count(int argc, char **argv);
@@ -59,11 +60,12 @@ void show_help(const char *program_name) {
       "       lighter        correct short-read sequencing errors\n"
       "       minimap2       align reads with bundled Minimap2\n"
       "       endconsensus   extend contig ends from SAM overhang consensus\n"
+      "       refsort        group SAM alignments by reference in header order\n"
       "       count          kmer counting\n"
       "       pack-unitig-edges   pack weighted unitigs for reduction\n"
       "       read2sdbg      build sdbg from reads\n"
-      "       seq2sdbg       build sdbg from megahit contigs + edges\n"
-      "       contig2fastg   convert MEGAHIT's k*.contigs.fa to fastg format\n"
+      "       seq2sdbg       build SdBG from Klong contigs and edges\n"
+      "       contig2fastg   convert k*.contigs.fa to FASTG\n"
       "       readstat       calculate read stats (# of reads, bases, longest, "
       "shortest, average)\n"
       "       filterbylen    filter contigs by length\n"
@@ -77,7 +79,7 @@ void show_help(const char *program_name) {
       program_name);
 }
 
-int megahit_core_main(int argc, char **argv) {
+int klong_core_main(int argc, char **argv) {
   if (argc < 2) {
     show_help(argv[0]);
     exit(1);
@@ -99,6 +101,8 @@ int megahit_core_main(int argc, char **argv) {
     return main_minimap2(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "endconsensus") == 0) {
     return main_contig_end_consensus(argc - 1, argv + 1);
+  } else if (strcmp(argv[1], "refsort") == 0) {
+    return main_reference_sort(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "count") == 0) {
     return main_kmer_count(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "pack-unitig-edges") == 0) {

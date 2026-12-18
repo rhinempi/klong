@@ -114,6 +114,10 @@ class SequencePackage {
     return SeqView(this, GetSeqID(offset));
   }
 
+  TAddress GetRawAddressByOffset(size_t offset) const {
+    return {sequences_.data() + offset / kBasesPerWord, offset % kBasesPerWord};
+  }
+
  private:
   unsigned GetSeqLength(size_t seq_id) const {
     if (seq_id < num_fixed_len_) {
@@ -137,8 +141,7 @@ class SequencePackage {
   }
 
   TAddress GetRawAddress(size_t seq_id, unsigned offset = 0) const {
-    size_t index = StartPos(seq_id) + offset;
-    return {sequences_.data() + index / kBasesPerWord, index % kBasesPerWord};
+    return GetRawAddressByOffset(StartPos(seq_id) + offset);
   }
 
   uint64_t GetSeqID(size_t full_offset) const {

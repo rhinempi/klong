@@ -33,8 +33,12 @@ class BaseSequenceSortingEngine {
   };
 
  public:
-  BaseSequenceSortingEngine(int64_t mem, int mem_flag, int n_threads)
-      : host_mem_(mem), mem_flag_(mem_flag), n_threads_(n_threads){};
+  BaseSequenceSortingEngine(int64_t mem, int mem_flag, int n_threads,
+                            double automatic_sort_memory_fraction = 1.0)
+      : host_mem_(mem),
+        mem_flag_(mem_flag),
+        n_threads_(n_threads),
+        automatic_sort_memory_fraction_(automatic_sort_memory_fraction) {}
   virtual ~BaseSequenceSortingEngine() = default;
 
   /**
@@ -210,6 +214,7 @@ class BaseSequenceSortingEngine {
   int64_t host_mem_{};
   int mem_flag_{};
   unsigned n_threads_{};
+  double automatic_sort_memory_fraction_;
   MemoryStat meta_{};  // set by Initialize return
   std::function<void(uint32_t *, int64_t)>
       substr_sort_;  // set after Initialize

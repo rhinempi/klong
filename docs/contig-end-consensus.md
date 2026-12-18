@@ -1,15 +1,13 @@
 # Contig-End Mapping and Consensus
 
-The production workflow is now native C++ and does not require Python. See
-[native executable and resume details](native-executable.md). The historical
-Python driver remains in the source tree only for regression comparison;
-its numbered checkpoints cannot be resumed by the native driver.
+The native workflow handles mapping, consensus, and checkpoints in C++.
+See [native executable and resume details](native-executable.md).
 
 The default schedule assembles reduction k61, runs cut-out extension at
-k21, k31, and k41, then flanks at k81, k101, k121, and k141. The default k81
-graph uses pooled full contigs from reduction and extension, without read
-alignment or consensus. Flanking targets above k100 use local de Bruijn graph
-assembly of reads from the binary library and iterative edges instead.
+k21, k31, and k41, then flanks at k81, k101, k121, and k141. The first
+flanking graph uses pooled full contigs from reduction and extension, with
+Minimap2 consensus enabled by default. Subsequent flanking targets above
+k100 use local de Bruijn graph assembly and iterative read edges.
 
 During extension and after the first flanking graph through k100, consensus runs:
 
@@ -93,6 +91,45 @@ for diagnostics, including those omitted from the FASTA.
 by a newline. Zero extensions produce an empty FASTA and `0 0` metadata. The
 next graph builder applies its usual minimum sequence length of next_k + 1.
 
+## BAM Mapping and Streaming Consensus
+
+Enable `--samtools-consensus` with `samtools` on PATH. The mapper stages the
+filtered SAM and records the reference names and lengths used by its retained
+alignments. Samtools uses that dictionary to write compressed `reads.bam`.
+The dictionary preserves FASTA order and omits unused references. Klong
+removes the staged SAM and dictionary after conversion.
+
+Samtools sorts the filtered BAM into `reads.sorted.bam` using at most 16 sort
+threads and a 256 MiB sort buffer per thread. Both BAM files are kept in
+`flank_mapping/` with separate mapping and sorting manifests for resume.
+Consensus decodes the sorted BAM through a pipe, streams the original FASTA
+alongside the alignments, and releases each reference's vote arrays after
+writing its consensus. The statistics include every FASTA reference.
+
+### Group SAM by reference
+
+`klong refsort` reads SAM from standard input and writes SAM in `@SQ` order.
+It groups alignments by their target reference and preserves the fields of
+each alignment. It sets `GO:reference` in the output header. Positions within
+each reference group may be in any order.
+
+```sh
+samtools view -@ 7 -h reads.bam |
+  klong refsort -t 16 --tmp-dir scratch > reads.grouped.sam
+
+klong endconsensus --reference-sorted --independent-reads \
+  ends.fa extended.fa consensus.tsv - < reads.grouped.sam
+```
+
+Decoding with `samtools view -h` passes the reference dictionary to the sorter.
+For consensus, the dictionary must follow the input FASTA order. The
+The total working budget at startup is the smaller of 60 GiB and available
+memory. Available memory accounts for Linux host RAM and remaining space
+under detected cgroup v2 memory limits. `--memory-mib` can lower the budget,
+with a minimum of 8 MiB. The sorter estimates dictionary and alignment-buffer
+sizes and spills sorted batches to anonymous files in the scratch directory
+as needed. Its process RSS also includes the runtime and I/O buffers.
+
 ## Consensus Algorithm
 
 The `endconsensus` core subcommand streams SAM and uses the project's two-bit
@@ -172,7 +209,7 @@ unfiltered consensus completion records when consensus is executed again.
 ## Standalone Use and Tests
 
 ```sh
-megahit_core endconsensus ends.fa extended.fa consensus.tsv library.0.sam library.1.sam
+klong_core endconsensus ends.fa extended.fa consensus.tsv library.0.sam library.1.sam
 cmake --build build --target end_consensus_test
 ```
 

@@ -20,7 +20,7 @@ by default, with the original base-record preservation rule described below.
 To select the standalone core's exact merge backend:
 
 ```sh
-megahit --core prefixbf --mode merge --merge_dedup sort --sort_memory_mb 128 [edge and contig inputs]
+klong --core prefixbf --mode merge --merge_dedup sort --sort_memory_mb 128 [edge and contig inputs]
 ```
 
 `--merge-sort-memory` is the total record-buffer budget in MiB, shared by sorting
@@ -145,7 +145,7 @@ The optional benchmark harness measures native processes and hashes their output
 before removing its own generated edge files:
 
 ```sh
-python3 tests/benchmark_merge_dedup.py --core build/megahit_core \
+python3 tests/benchmark_merge_dedup.py --core build/klong_core \
   --work-dir /tmp/merge-dedup-benchmark --long-prefix READ_COUNT_PREFIX \
   --contig SHORT_CONTIG_FASTA --long-contig LONG_CONTIG_FASTA \
   --short-k 21 --long-k 29 --threads 1,8 --repeats 3 --sort-memory 128

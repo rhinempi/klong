@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.5...4.1)
-project(megahit)
+project(klong)
 set(CMAKE_VERBOSE_MAKEFILE ON)
 
 if (CMAKE_VERSION VERSION_LESS "3.1")
@@ -45,7 +45,7 @@ find_package(BZip2 REQUIRED)
 find_package(OpenMP REQUIRED)
 find_package(Threads REQUIRED)
 
-# Keep the upstream C implementation separate from MEGAHIT's C++ sources.
+# Keep the upstream C implementation separate from Klong's C++ sources.
 add_library(flash STATIC
         src/flash/flash.c
         src/flash/combine_reads.c
@@ -91,7 +91,6 @@ set(CMAKE_CXX_FLAGS_DEBUG "-g -ggdb -O1 -D_LIBCPP_DEBUG -D_GLIBCXX_DEBUG")
 
 if (COVERAGE)
     set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -g -O0 --coverage")
-    set(COV_PY "coverage run")
 endif (COVERAGE)
 
 if (SANITIZER)
@@ -105,7 +104,7 @@ endif (TSAN)
 
 message(STATUS "Build type: ${CMAKE_BUILD_TYPE}: ${CMAKE_CXX_FLAGS}")
 
-set(MEGAHIT_CORE_SOURCE
+set(KLONG_CORE_SOURCE
         ${OTHER_SOURCE}
         ${ASMBL_SOURCE}
         ${IDBA_SOURCE}
@@ -116,20 +115,20 @@ set(MEGAHIT_CORE_SOURCE
         ${TOOLKIT_SOURCE}
         ${BLOOM_FILTER_SOURCE})
 
-add_library(megahit_objects OBJECT ${MEGAHIT_CORE_SOURCE})
-target_include_directories(megahit_objects PRIVATE ${ZLIB_INCLUDE_DIRS} src/vendor/libsais/include)
-target_compile_definitions(megahit_objects PRIVATE LIBSAIS_OPENMP)
-add_executable(megahit_core EXCLUDE_FROM_ALL src/native/core_entry.cpp $<TARGET_OBJECTS:megahit_objects>)
+add_library(klong_objects OBJECT ${KLONG_CORE_SOURCE})
+target_include_directories(klong_objects PRIVATE ${ZLIB_INCLUDE_DIRS} src/vendor/libsais/include)
+target_compile_definitions(klong_objects PRIVATE LIBSAIS_OPENMP)
+add_executable(klong_core EXCLUDE_FROM_ALL src/native/core_entry.cpp $<TARGET_OBJECTS:klong_objects>)
 
 
 if (STATIC_BUILD)
     # TODO dirty
     set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -Wl,--whole-archive -lpthread -Wl,--no-whole-archive -static")
-    set_target_properties(megahit_core PROPERTIES LINK_SEARCH_START_STATIC ON)
-    set_target_properties(megahit_core PROPERTIES LINK_SEARCH_END_STATIC ON)
+    set_target_properties(klong_core PROPERTIES LINK_SEARCH_START_STATIC ON)
+    set_target_properties(klong_core PROPERTIES LINK_SEARCH_END_STATIC ON)
 endif (STATIC_BUILD)
 
-target_link_libraries(megahit_core ${ZLIB_LIBRARIES} flash lighter minimap2 libsais)
+target_link_libraries(klong_core ${ZLIB_LIBRARIES} flash lighter minimap2 libsais)
 
 file(GLOB PIGZ_EMBED_DEPENDENCIES "${CMAKE_SOURCE_DIR}/src/pigz/*")
 add_custom_command(
@@ -171,92 +170,96 @@ if(BUNDLED_GGCAT)
     set_property(SOURCE "${GGCAT_EMBED}" APPEND PROPERTY OBJECT_DEPENDS "${GGCAT_OUTPUT}")
 endif()
 
-add_executable(megahit src/native/entry.cpp src/native/platform.cpp src/native/workflow.cpp
+add_executable(klong src/native/entry.cpp src/native/platform.cpp src/native/workflow.cpp
         src/native/end_anchors.cpp
-        ${CMAKE_CURRENT_BINARY_DIR}/native_pigz.cpp ${GGCAT_EMBED} $<TARGET_OBJECTS:megahit_objects>)
+        ${CMAKE_CURRENT_BINARY_DIR}/native_pigz.cpp ${GGCAT_EMBED} $<TARGET_OBJECTS:klong_objects>)
 if(BUNDLED_GGCAT)
-    add_dependencies(megahit klong_ggcat)
+    add_dependencies(klong klong_ggcat)
 else()
-    target_compile_definitions(megahit PRIVATE KLONG_LEGACY_COUNTER_DEFAULT)
+    target_compile_definitions(klong PRIVATE KLONG_LEGACY_COUNTER_DEFAULT)
 endif()
-target_include_directories(megahit PRIVATE ${ZLIB_INCLUDE_DIRS} ${BZIP2_INCLUDE_DIR})
-target_compile_definitions(megahit PRIVATE MEGAHIT_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/test_data")
-target_link_libraries(megahit ${ZLIB_LIBRARIES} ${BZIP2_LIBRARIES} flash lighter minimap2 libsais edlib)
+target_include_directories(klong PRIVATE ${ZLIB_INCLUDE_DIRS} ${BZIP2_INCLUDE_DIR})
+target_compile_definitions(klong PRIVATE KLONG_TEST_DATA_DIR="${CMAKE_SOURCE_DIR}/test_data")
+target_link_libraries(klong ${ZLIB_LIBRARIES} ${BZIP2_LIBRARIES} flash lighter minimap2 libsais edlib)
 if(STATIC_BUILD)
-    set_target_properties(megahit PROPERTIES LINK_SEARCH_START_STATIC ON LINK_SEARCH_END_STATIC ON)
+    set_target_properties(klong PROPERTIES LINK_SEARCH_START_STATIC ON LINK_SEARCH_END_STATIC ON)
 endif()
-# Retain the established build target name; its artifact is now a native ELF.
-add_custom_target(embedded_megahit ALL DEPENDS megahit)
-
-set(TEST_DATA ${CMAKE_SOURCE_DIR}/test_data)
-
 add_custom_target(
         simple_test
-        COMMAND ./megahit --test -t 2 -o test-embedded --force
+        COMMAND $<TARGET_FILE:klong> --test -t 2 -o test-klong --force
+        DEPENDS klong
+        VERBATIM
 )
 
-add_dependencies(simple_test embedded_megahit)
+add_executable(native_fastq_converter EXCLUDE_FROM_ALL tests/native_fastq_converter.cpp src/native/platform.cpp)
+target_include_directories(native_fastq_converter PRIVATE ${ZLIB_INCLUDE_DIRS} ${BZIP2_INCLUDE_DIR})
+target_link_libraries(native_fastq_converter ${ZLIB_LIBRARIES} ${BZIP2_LIBRARIES} Threads::Threads)
 
 add_custom_target(flash_test
         COMMAND ${CMAKE_COMMAND} -E env
-                "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+                "KLONG_TEST_FASTQ_CONVERTER=$<TARGET_FILE:native_fastq_converter>"
+                "KLONG_TEST_PIGZ=${CMAKE_CURRENT_BINARY_DIR}/optional-pigz-native/pigz${CMAKE_EXECUTABLE_SUFFIX}"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_flash.py
-        DEPENDS megahit_core
+        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_NATIVE=$<TARGET_FILE:klong>"
+                python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_native_workflow.py -k flash
+        DEPENDS klong native_fastq_converter
         VERBATIM)
 
 add_custom_target(minimap2_test
         COMMAND ${CMAKE_COMMAND} -E env
-                "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+                "MEGAHIT_TEST_CORE=$<TARGET_FILE:klong_core>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_minimap2.py
-        DEPENDS megahit_core
+        DEPENDS klong_core
         VERBATIM)
 
 add_custom_target(contig_ends_test
-        COMMAND python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_contig_ends.py
+        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_NATIVE=$<TARGET_FILE:klong>"
+                python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_native_workflow.py -k contig_end
+        DEPENDS klong
         VERBATIM)
 
 add_custom_target(end_consensus_test
         COMMAND ${CMAKE_COMMAND} -E env
-                "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+                "MEGAHIT_TEST_CORE=$<TARGET_FILE:klong_core>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_end_consensus.py
-        DEPENDS megahit_core
+        DEPENDS klong_core
         VERBATIM)
 
 add_custom_target(reporting_test
         COMMAND ${CMAKE_COMMAND} -E env
-                "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+                "MEGAHIT_TEST_CORE=$<TARGET_FILE:klong_core>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_reporting.py
-        DEPENDS megahit_core
+        DEPENDS klong_core
         VERBATIM)
 
 add_custom_target(query_merge_test
         COMMAND ${CMAKE_COMMAND} -E env
-                "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+                "MEGAHIT_TEST_CORE=$<TARGET_FILE:klong_core>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_query_merge.py
-        DEPENDS megahit_core
+        DEPENDS klong_core
         VERBATIM)
 
 add_custom_target(pigz_test
-        COMMAND python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_pigz_build.py
+        COMMAND python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_native_build.py
         VERBATIM)
 
 add_custom_target(native_workflow_test
-        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_NATIVE=$<TARGET_FILE:megahit>"
+        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_NATIVE=$<TARGET_FILE:klong>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_native_workflow.py
-        DEPENDS megahit
+        DEPENDS klong
         VERBATIM)
 
 add_custom_target(reduction_test
-        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_CORE=$<TARGET_FILE:klong_core>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_reduce.py
-        DEPENDS megahit_core
+        DEPENDS klong_core
         VERBATIM)
 
 add_custom_target(merge_dedup_test
-        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_CORE=$<TARGET_FILE:megahit_core>"
+        COMMAND ${CMAKE_COMMAND} -E env "MEGAHIT_TEST_CORE=$<TARGET_FILE:klong_core>"
                 python3 -m unittest discover -s ${CMAKE_SOURCE_DIR}/tests -p test_merge_dedup.py
-        DEPENDS megahit_core
+        DEPENDS klong_core
         VERBATIM)
 
-install(TARGETS megahit DESTINATION bin)
+install(TARGETS klong DESTINATION bin)
 install(DIRECTORY test_data DESTINATION share/${PROJECT_NAME})

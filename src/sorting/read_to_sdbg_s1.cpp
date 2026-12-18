@@ -73,10 +73,6 @@ inline uint8_t ExtractHeadTail(const uint32_t *item, int64_t spacing,
          ((1 << 2 * Read2SdbgS1::kBWTCharNumBits) - 1);
 }
 
-inline uint8_t ExtractPrevNext(int64_t readinfo) {
-  return readinfo & ((1 << 2 * Read2SdbgS1::kBWTCharNumBits) - 1);
-}
-
 }  // namespace
 
 // sorting core functions
@@ -110,22 +106,6 @@ Read2SdbgS1::MemoryStat Read2SdbgS1::Initialize() {
 
   if (opt_.solid_threshold > 1) {
     seq_pkg_->is_solid.reset(seq_pkg_->package.base_count());
-  }
-
-  // --- initialize output mercy files ---
-  seq_pkg_->n_mercy_files = 1;
-
-  while (seq_pkg_->n_mercy_files * 10485760LL <
-             static_cast<int64_t>(seq_pkg_->package.seq_count()) &&
-         seq_pkg_->n_mercy_files < 64) {
-    seq_pkg_->n_mercy_files <<= 1;
-  }
-  xinfo("Number of files for mercy candidate reads: {}\n",
-        seq_pkg_->n_mercy_files);
-
-  for (int i = 0; i < seq_pkg_->n_mercy_files; ++i) {
-    auto file_name = opt_.output_prefix + ".mercy_cand." + std::to_string(i);
-    mercy_files_.push_back(xfopen(file_name.c_str(), "wb"));
   }
 
   // --- initialize stat ---
@@ -304,49 +284,21 @@ void Read2SdbgS1::Lv2ExtractSubString(OffsetFetcher &fetcher,
     unsigned offset = (full_offset >> 1) - seq_view.full_offset_in_pkg();
     unsigned read_length = seq_view.length();
     unsigned num_chars_to_copy = opt_.k - 1;
-    unsigned char prev, next, head,
-        tail;  // (k+1)=abScd, prev=a, head=b, tail=c, next=d
-
-    assert(offset < read_length);
-
-    if (offset > 1) {
-      head = seq_view.base_at(offset - 1);
-      prev = seq_view.base_at(offset - 2);
-    } else {
-      prev = kSentinelValue;
-
-      if (offset > 0) {
-        head = seq_view.base_at(offset - 1);
-      } else {
-        head = kSentinelValue;
-      }
-    }
-
-    if (offset + opt_.k < read_length) {
-      tail = seq_view.base_at(offset + opt_.k - 1);
-      next = seq_view.base_at(offset + opt_.k);
-    } else {
-      next = kSentinelValue;
-
-      if (offset + opt_.k - 1 < read_length) {
-        tail = seq_view.base_at(offset + opt_.k - 1);
-      } else {
-        tail = kSentinelValue;
-      }
-    }
+    const unsigned head = offset > 0 ? seq_view.base_at(offset - 1) : kSentinelValue;
+    const unsigned tail = offset + opt_.k - 1 < read_length
+                              ? seq_view.base_at(offset + opt_.k - 1)
+                              : kSentinelValue;
 
     auto ptr_and_offset = seq_view.raw_address();
     int start_offset = ptr_and_offset.second;
     const uint32_t *read_p = ptr_and_offset.first;
     int words_this_read = DivCeiling(start_offset + read_length, 16);
-    uint64_t read_info;
 
     if (strand == 0) {
       CopySubstring(substr_ptr, read_p, offset + start_offset,
                     num_chars_to_copy, 1, words_this_read, words_per_substr_);
       auto last_word = substr_ptr + int64_t(words_per_substr_ - 1) * 1;
       *last_word |= (head << kBWTCharNumBits) | tail;
-      read_info = (full_offset << 6) | (prev << 3) | next;
     } else {
       CopySubstringRC(substr_ptr, read_p, offset + start_offset,
                       num_chars_to_copy, 1, words_this_read, words_per_substr_);
@@ -354,203 +306,42 @@ void Read2SdbgS1::Lv2ExtractSubString(OffsetFetcher &fetcher,
       *last_word |= ((tail == kSentinelValue ? kSentinelValue : 3 - tail)
                      << kBWTCharNumBits) |
                     (head == kSentinelValue ? kSentinelValue : 3 - head);
-      read_info =
-          (full_offset << 6) |
-          ((next == kSentinelValue ? kSentinelValue : (3 - next)) << 3) |
-          (prev == kSentinelValue ? kSentinelValue : (3 - prev));
     }
 
-    DecomposeUint64(substr_ptr + words_per_substr_, read_info);
+    DecomposeUint64(substr_ptr + words_per_substr_, full_offset);
     substr_ptr += words_per_substr_ + 2;
   }
 }
 
 void Read2SdbgS1::Lv2Postprocess(int64_t from, int64_t to, int thread,
                                  uint32_t *substr) {
-  int64_t end_idx;
-  int64_t count_prev_head[5][5];
-  int64_t count_tail_next[5][5];
-  int64_t count_head_tail[(1 << 2 * kBWTCharNumBits) - 1];
+  const int stride = words_per_substr_ + 2;
+  for (int64_t start = from; start < to;) {
+    int64_t counts[1 << (2 * kBWTCharNumBits)]{};
+    uint32_t *first = substr + start * stride;
+    int64_t end = start;
+    do {
+      ++counts[ExtractHeadTail(substr + end * stride, 1, words_per_substr_)];
+      ++end;
+    } while (end < to && !IsDiffKMinusOneMer(first, substr + end * stride, 1, opt_.k));
 
-  for (int64_t i = from; i < to; i = end_idx) {
-    end_idx = i + 1;
-    uint32_t *first_item = substr + i * (2 + words_per_substr_);
-
-    memset(count_prev_head, 0, sizeof(count_prev_head));
-    memset(count_tail_next, 0, sizeof(count_tail_next));
-    memset(count_head_tail, 0, sizeof(count_head_tail));
-
-    {
-      auto read_info = ComposeUint64(first_item + words_per_substr_);
-      uint8_t prev_and_next = ExtractPrevNext(read_info);
-      uint8_t head_and_tail = ExtractHeadTail(first_item, 1, words_per_substr_);
-      count_prev_head[prev_and_next >> 3][head_and_tail >> 3]++;
-      count_tail_next[head_and_tail & 7][prev_and_next & 7]++;
-      count_head_tail[head_and_tail]++;
-    }
-
-    while (end_idx < to) {
-      if (IsDiffKMinusOneMer(first_item,
-                             substr + end_idx * (2 + words_per_substr_), 1,
-                             opt_.k)) {
-        break;
-      }
-
-      auto read_info = ComposeUint64(first_item + words_per_substr_);
-      uint8_t prev_and_next = ExtractPrevNext(read_info);
-      uint8_t head_and_tail = ExtractHeadTail(
-          substr + end_idx * (words_per_substr_ + 2), 1, words_per_substr_);
-      count_prev_head[prev_and_next >> 3][head_and_tail >> 3]++;
-      count_tail_next[head_and_tail & 7][prev_and_next & 7]++;
-      count_head_tail[head_and_tail]++;
-
-      ++end_idx;
-    }
-
-    int has_in = 0, has_out = 0;
-
-    for (int j = 0; j < 4; ++j) {
-      for (int x = 0; x < 4; ++x) {
-        if (count_prev_head[x][j] >= opt_.solid_threshold) {
-          has_in |= 1 << j;
-          break;
-        }
-      }
-
-      for (int x = 0; x < 4; ++x) {
-        if (count_tail_next[j][x] >= opt_.solid_threshold) {
-          has_out |= 1 << j;
-          break;
-        }
-      }
-    }
-
-    int l_has_out = 0, r_has_in = 0;
-
-    for (int j = 0; j < 4; ++j) {
-      for (int x = 0; x < 4; ++x) {
-        if (count_head_tail[(j << kBWTCharNumBits) | x] >=
-            opt_.solid_threshold) {
-          l_has_out |= 1 << j;
-          r_has_in |= 1 << x;
-        }
-      }
-    }
-
-    while (i < end_idx) {
-      uint8_t head_and_tail = ExtractHeadTail(
-          substr + i * (2 + words_per_substr_), 1, words_per_substr_);
-      uint8_t head = head_and_tail >> 3;
-      uint8_t tail = head_and_tail & 7;
-
-      if (head != kSentinelValue && tail != kSentinelValue) {
-        edge_counter_.Add(count_head_tail[head_and_tail], thread);
-      }
-      if (head != kSentinelValue && tail != kSentinelValue &&
-          count_head_tail[head_and_tail] >= opt_.solid_threshold) {
-        for (int64_t j = 0; j < count_head_tail[head_and_tail]; ++j, ++i) {
-          int64_t read_info =
-              ComposeUint64(substr + i * (2 + words_per_substr_) +
-                            words_per_substr_) >>
-              6;
-          auto seq_view = seq_pkg_->package.GetSeqViewByOffset(read_info >> 1);
-          int strand = read_info & 1;
-          int64_t read_id = seq_view.id();
-          int offset = (read_info >> 1) - seq_view.full_offset_in_pkg() - 1;
-          int l_offset = strand == 0 ? offset : offset + 1;
-          int r_offset = strand == 0 ? offset + 1 : offset;
-
-          // mark this is a solid edge
-          seq_pkg_->is_solid.set((read_info >> 1) - 1);
-
-          if (!(has_in & (1 << head))) {
-            // no in
-            int64_t packed_mercy_cand =
-                ((seq_view.full_offset_in_pkg() + l_offset) << 2) |
-                (1 + strand);
-            fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                   mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-          }
-
-          if (!(has_out & (1 << tail))) {
-            // no out
-            int64_t packed_mercy_cand =
-                ((seq_view.full_offset_in_pkg() + r_offset) << 2) |
-                (2 - strand);
-            fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                   mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-          }
-        }
-      } else {
-        // not solid, but we still need to tell whether its left/right kmer is
-        // solid
-        for (int64_t j = 0; j < count_head_tail[head_and_tail]; ++j, ++i) {
-          int64_t read_info =
-              ComposeUint64(substr + i * (2 + words_per_substr_) +
-                            words_per_substr_) >>
-              6;
-          auto seq_view = seq_pkg_->package.GetSeqViewByOffset(read_info >> 1);
-          int strand = read_info & 1;
-          int64_t read_id = seq_view.id();
-          int offset = (read_info >> 1) - seq_view.full_offset_in_pkg() - 1;
-
-          int l_offset = strand == 0 ? offset : offset + 1;
-          int r_offset = strand == 0 ? offset + 1 : offset;
-
-          if (l_has_out & (1 << head)) {
-            if (has_in & (1 << head)) {
-              // has both in & out
-              int64_t packed_mercy_cand =
-                  ((seq_view.full_offset_in_pkg() + l_offset) << 2) | 0;
-              fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                     mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-            } else {
-              // has out but no in
-              int64_t packed_mercy_cand =
-                  ((seq_view.full_offset_in_pkg() + l_offset) << 2) |
-                  (1 + strand);
-              fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                     mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-            }
-          } else {
-            if (has_in & (1 << head)) {
-              // has in but no out
-              int64_t packed_mercy_cand =
-                  ((seq_view.full_offset_in_pkg() + l_offset) << 2) |
-                  (2 - strand);
-              fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                     mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-            }
-          }
-
-          if (r_has_in & (1 << tail)) {
-            if (has_out & (1 << tail)) {
-              // has both in & out
-              int64_t packed_mercy_cand =
-                  ((seq_view.full_offset_in_pkg() + r_offset) << 2) | 0;
-              fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                     mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-            } else {
-              // has in but no out
-              int64_t packed_mercy_cand =
-                  ((seq_view.full_offset_in_pkg() + r_offset) << 2) |
-                  (2 - strand);
-              fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                     mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-            }
-          } else {
-            if (has_out & (1 << tail)) {
-              // has out but no in
-              int64_t packed_mercy_cand =
-                  ((seq_view.full_offset_in_pkg() + r_offset) << 2) |
-                  (1 + strand);
-              fwrite(&packed_mercy_cand, sizeof(packed_mercy_cand), 1,
-                     mercy_files_[read_id & (seq_pkg_->n_mercy_files - 1)]);
-            }
+    for (int64_t i = start; i < end;) {
+      const auto bases = ExtractHeadTail(substr + i * stride, 1, words_per_substr_);
+      const auto count = counts[bases];
+      const auto edge_end = i + count;
+      if ((bases >> kBWTCharNumBits) != kSentinelValue &&
+          (bases & ((1 << kBWTCharNumBits) - 1)) != kSentinelValue) {
+        edge_counter_.Add(count, thread);
+        if (count >= opt_.solid_threshold) {
+          for (int64_t j = i; j < edge_end; ++j) {
+            const auto offset = ComposeUint64(substr + j * stride + words_per_substr_) >> 1;
+            seq_pkg_->is_solid.set(offset - 1);
           }
         }
       }
+      i = edge_end;
     }
+    start = end;
   }
 }
 
@@ -560,7 +351,4 @@ void Read2SdbgS1::Lv0Postprocess() {
         edge_counter_.GetNumSolidEdges(opt_.solid_threshold));
   std::ofstream counting_file(std::string(opt_.output_prefix) + ".counting");
   edge_counter_.DumpStat(counting_file);
-  for (int i = 0; i < seq_pkg_->n_mercy_files; ++i) {
-    fclose(mercy_files_[i]);
-  }
 }

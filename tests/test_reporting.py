@@ -6,14 +6,8 @@ import subprocess
 import tempfile
 import unittest
 
-from test_flash import load_launcher
 
 CORE = os.environ.get('MEGAHIT_TEST_CORE')
-
-
-class ReportingDefaultsTest(unittest.TestCase):
-    def test_launcher_disables_reports_by_default(self):
-        self.assertFalse(load_launcher().opt.human_readable_output)
 
 
 @unittest.skipUnless(CORE, 'set MEGAHIT_TEST_CORE to the newly built core')
@@ -85,20 +79,27 @@ class BinaryOnlyReductionTest(unittest.TestCase):
         library.write_text(str(reads) + '\nse ' + str(reads) + '\n')
         subprocess.run([CORE, 'buildlib', str(library), str(library), '1'],
                        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-        outputs = []
-        for report in [None, '1']:
-            output = self.root / 'count-{}'.format(report)
+        outputs = {}
+        for label, overrides in [
+                ('default', {}),
+                ('klong', {'KLONG_HUMAN_READABLE_OUTPUT': '1'}),
+                ('legacy', {'MEGAHIT_HUMAN_READABLE_OUTPUT': '1'}),
+                ('disabled', {'KLONG_HUMAN_READABLE_OUTPUT': '0',
+                              'MEGAHIT_HUMAN_READABLE_OUTPUT': '1'})]:
+            output = self.root / ('count-' + label)
             env = os.environ.copy()
+            env.pop('KLONG_HUMAN_READABLE_OUTPUT', None)
             env.pop('MEGAHIT_HUMAN_READABLE_OUTPUT', None)
-            if report is not None:
-                env['MEGAHIT_HUMAN_READABLE_OUTPUT'] = report
+            env.update(overrides)
             subprocess.run([CORE, 'count', '-k', '21', '-m', '1', '--host_mem', '100000000',
                             '--mem_flag', '0', '--output_prefix', str(output),
                             '--num_cpu_threads', '1', '--read_lib_file', str(library)],
                            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-            outputs.append(output)
-        self.assertEqual(list(self.root.glob(outputs[0].name + '*.txt')), [])
-        self.assertTrue(list(self.root.glob(outputs[1].name + '*.txt')))
-        for suffix in ['.edges.0', '.edges.info']:
-            self.assertEqual(Path(str(outputs[0]) + suffix).read_bytes(),
-                             Path(str(outputs[1]) + suffix).read_bytes())
+            outputs[label] = output
+        for label, output in outputs.items():
+            with self.subTest(label=label):
+                reports = list(self.root.glob(output.name + '*.txt'))
+                self.assertEqual(bool(reports), label in ('klong', 'legacy'))
+                for suffix in ['.edges.0', '.edges.info']:
+                    self.assertEqual(Path(str(outputs['default']) + suffix).read_bytes(),
+                                     Path(str(output) + suffix).read_bytes())

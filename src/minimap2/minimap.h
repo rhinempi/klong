@@ -190,6 +190,7 @@ typedef struct {
 	int64_t cap_kalloc;
 
 	const char *split_prefix;
+	uint8_t *sam_used_refs; // Optional bitmap of references in emitted outward-only records.
 } mm_mapopt_t;
 
 // index reader

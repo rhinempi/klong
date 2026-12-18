@@ -21,11 +21,9 @@
 
 #include "read_to_sdbg.h"
 
-#include <omp.h>
 #include <string>
 #include <vector>
 
-#include "kmlib/kmsort.h"
 #include "sequence/copy_substr.h"
 #include "sequence/kmer.h"
 #include "utils/utils.h"
@@ -118,152 +116,6 @@ Read2SdbgS2::MemoryStat Read2SdbgS2::Initialize() {
       words_per_substr_,
       0,
   };
-
-  if (!opt_.need_mercy || opt_.solid_threshold == 1) {
-    return ret;
-  }
-
-  SimpleTimer timer;
-
-  timer.reset();
-  timer.start();
-  xinfo("Adding mercy edges...\n");
-
-  std::vector<uint64_t> mercy_cand;
-  uint64_t num_mercy = 0;
-  AtomicBitVector read_marker;
-  read_marker.reset(seq_pkg_->package.seq_count());
-
-  for (int fid = 0; fid < seq_pkg_->n_mercy_files; ++fid) {
-    auto file_name = opt_.output_prefix + ".mercy_cand." + std::to_string(fid);
-    std::ifstream mercy_file(file_name,
-                             std::ifstream::binary | std::ifstream::in);
-    mercy_cand.clear();
-
-    uint64_t buf[4096];
-    BufferedReader mercy_reader;
-    mercy_reader.reset(&mercy_file);
-    size_t size_read;
-
-    while ((size_read = mercy_reader.read(buf, 4096)) > 0) {
-      assert(size_read % sizeof(uint64_t) == 0);
-      mercy_cand.insert(mercy_cand.end(), buf,
-                        buf + size_read / sizeof(uint64_t));
-    }
-
-    xinfo("Mercy file: {s}, {}\n", file_name.c_str(), mercy_cand.size());
-    kmlib::kmsort(mercy_cand.begin(), mercy_cand.end());
-
-    // multi threading
-    uint64_t avg = DivCeiling(mercy_cand.size(), opt_.n_threads);
-    std::vector<uint64_t> start_idx(opt_.n_threads);
-    std::vector<uint64_t> end_idx(opt_.n_threads);
-
-    // manually distribute threads
-    for (int tid = 0; tid < opt_.n_threads; ++tid) {
-      if (tid == 0) {
-        start_idx[tid] = 0;
-      } else {
-        start_idx[tid] = end_idx[tid - 1];
-      }
-
-      uint64_t this_end =
-          std::min(start_idx[tid] + avg, (uint64_t)mercy_cand.size());
-      size_t read_id = 0;
-      if (this_end < mercy_cand.size()) {
-        read_id =
-            seq_pkg_->package.GetSeqViewByOffset(mercy_cand[this_end] >> 2)
-                .id();
-      }
-
-      while (this_end < mercy_cand.size() &&
-             seq_pkg_->package.GetSeqViewByOffset(mercy_cand[this_end] >> 2)
-                     .id() == read_id) {
-        ++this_end;
-      }
-
-      end_idx[tid] = this_end;
-    }
-
-    omp_set_num_threads(opt_.n_threads);
-
-#pragma omp parallel for reduction(+ : num_mercy)
-    for (int tid = 0; tid < opt_.n_threads; ++tid) {
-      std::vector<bool> no_in(seq_pkg_->package.max_length());
-      std::vector<bool> no_out(seq_pkg_->package.max_length());
-      std::vector<bool> has_solid_kmer(seq_pkg_->package.max_length());
-
-      uint64_t mercy_index = start_idx[tid];
-
-      // go read by read
-      while (mercy_index != end_idx[tid]) {
-        auto seq_view =
-            seq_pkg_->package.GetSeqViewByOffset(mercy_cand[mercy_index] >> 2);
-        size_t read_id = seq_view.id();
-        assert(!read_marker.at(read_id));
-        read_marker.set(read_id);
-        int first_0_out = seq_pkg_->package.max_length() + 1;
-        int last_0_in = -1;
-
-        std::fill(no_in.begin(), no_in.end(), false);
-        std::fill(no_out.begin(), no_out.end(), false);
-        std::fill(has_solid_kmer.begin(), has_solid_kmer.end(), false);
-
-        while (
-            mercy_index != end_idx[tid] &&
-            seq_pkg_->package.GetSeqViewByOffset(mercy_cand[mercy_index] >> 2)
-                    .id() == read_id) {
-          int offset =
-              (mercy_cand[mercy_index] >> 2) - seq_view.full_offset_in_pkg();
-          if ((mercy_cand[mercy_index] & 3) == 2) {
-            no_out[offset] = true;
-            first_0_out = std::min(first_0_out, offset);
-          } else if ((mercy_cand[mercy_index] & 3) == 1) {
-            no_in[offset] = true;
-            last_0_in = std::max(last_0_in, offset);
-          }
-
-          has_solid_kmer[offset] = true;
-          ++mercy_index;
-        }
-
-        if (last_0_in < first_0_out) {
-          continue;
-        }
-
-        auto read_length = seq_view.length();
-        int last_no_out = -1;
-
-        for (unsigned i = 0; i + opt_.k < read_length; ++i) {
-          if (seq_pkg_->is_solid.at(seq_view.full_offset_in_pkg() + i)) {
-            has_solid_kmer[i] = has_solid_kmer[i + 1] = true;
-          }
-        }
-
-        for (unsigned i = 0; i + opt_.k <= read_length; ++i) {
-          if (no_in[i] && last_no_out != -1) {
-            for (unsigned j = last_no_out; j < i; ++j) {
-              seq_pkg_->is_solid.set(seq_view.full_offset_in_pkg() + j);
-            }
-
-            num_mercy += i - last_no_out;
-          }
-
-          if (has_solid_kmer[i]) {
-            last_no_out = -1;
-          }
-
-          if (no_out[i]) {
-            last_no_out = i;
-          }
-        }
-      }
-    }
-  }
-
-  timer.stop();
-  xinfo("Adding mercy Done. Time elapsed: {.4}\n", timer.elapsed());
-  xinfo("Number mercy: {}\n", num_mercy);
 
   return ret;
 }

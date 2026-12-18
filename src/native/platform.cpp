@@ -227,31 +227,60 @@ void install_signals() {
 }
 void run(const std::string &executable, const std::vector<std::string> &arguments,
          const std::function<void(const std::string &)> &stderr_line, const std::string &stdout_path,
-         bool watch_idle) {
+         const std::vector<std::string> &stdin_command, bool watch_idle) {
   if (interrupted) throw Error("Interrupted");
   int pipes[2];
   if (pipe(pipes)) throw Error("Cannot create subprocess pipe");
-  std::cout.flush(); std::cerr.flush(); fflush(nullptr);
-  pid_t pid = fork();
-  if (pid < 0) { close(pipes[0]); close(pipes[1]); throw Error("Cannot fork subprocess"); }
-  if (pid == 0) {
-    setpgid(0, 0);
-    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
-    dup2(pipes[1], STDERR_FILENO); close(pipes[0]); close(pipes[1]);
-    if (!stdout_path.empty()) {
-      int output = open(stdout_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-      if (output < 0) _exit(126);
-      dup2(output, STDOUT_FILENO); close(output);
-    }
-    setenv("MEGAHIT_HUMAN_READABLE_OUTPUT", "0", 1);
-    std::vector<char *> argv; argv.push_back(const_cast<char *>(executable.c_str()));
-    for (const auto &argument : arguments) argv.push_back(const_cast<char *>(argument.c_str()));
-    argv.push_back(nullptr);
-    execv(executable.c_str(), argv.data());
-    dprintf(STDERR_FILENO, "Cannot execute %s: %s\n", executable.c_str(), std::strerror(errno));
-    _exit(127);
+  int input[2] = {-1, -1};
+  if (!stdin_command.empty() && pipe(input)) {
+    close(pipes[0]); close(pipes[1]);
+    throw Error("Cannot create subprocess input pipe");
   }
-  setpgid(pid, pid); active_child = pid; close(pipes[1]);
+  auto close_input = [&]() {
+    if (input[0] >= 0) { close(input[0]); close(input[1]); }
+  };
+  auto start = [&](const std::string &program, const std::vector<std::string> &args,
+                   pid_t group, bool producer) -> pid_t {
+    std::vector<char *> argv{const_cast<char *>(program.c_str())};
+    for (const auto &arg : args) argv.push_back(const_cast<char *>(arg.c_str()));
+    argv.push_back(nullptr);
+    const pid_t child = fork();
+    if (child != 0) {
+      if (child > 0) setpgid(child, group ? group : child);
+      return child;
+    }
+    if (setpgid(0, group) < 0) _exit(126);
+    signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+    if (dup2(pipes[1], STDERR_FILENO) < 0) _exit(126);
+    close(pipes[0]); close(pipes[1]);
+    if (producer) {
+      if (dup2(input[1], STDOUT_FILENO) < 0) _exit(126);
+    } else {
+      if (input[0] >= 0 && dup2(input[0], STDIN_FILENO) < 0) _exit(126);
+      if (!stdout_path.empty()) {
+        int output = open(stdout_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+        if (output < 0 || dup2(output, STDOUT_FILENO) < 0) _exit(126);
+        close(output);
+      }
+    }
+    close_input();
+    setenv("KLONG_HUMAN_READABLE_OUTPUT", "0", 1);
+    execvp(program.c_str(), argv.data());
+    dprintf(STDERR_FILENO, "Cannot execute %s: %s\n", program.c_str(), std::strerror(errno));
+    _exit(127);
+  };
+  std::cout.flush(); std::cerr.flush(); fflush(nullptr);
+  pid_t pid = start(executable, arguments, 0, false);
+  if (pid < 0) {
+    close_input(); close(pipes[0]); close(pipes[1]);
+    throw Error("Cannot fork subprocess");
+  }
+  active_child = pid;
+  pid_t producer = -1;
+  if (!stdin_command.empty()) {
+    producer = start(stdin_command.front(), {stdin_command.begin() + 1, stdin_command.end()}, pid, true);
+  }
+  close_input(); close(pipes[1]);
   if (interrupted) kill(-pid, SIGTERM);
   FILE *stream = fdopen(pipes[0], "r");
   char *line = nullptr;
@@ -294,21 +323,33 @@ void run(const std::string &executable, const std::vector<std::string> &argument
         }
       });
     }
+    if (!stdin_command.empty() && producer < 0) throw Error("Cannot fork input subprocess");
     ssize_t length;
     while ((length = getline(&line, &capacity, stream)) >= 0) {
       while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) --length;
       stderr_line(std::string(line, length));
     }
-    free(line); line = nullptr; fclose(stream); stream = nullptr;
+    bool read_error = ferror(stream);
+    free(line); line = nullptr;
+    fclose(stream); stream = nullptr;
     finish_watch();
-    int result = wait_child(pid); active_child = -1;
+    int result = wait_child(pid); pid = -1;
+    int input_result = producer > 0 ? wait_child(producer) : 0;
+    producer = -1;
+    active_child = -1;
+    if (read_error && !interrupted) throw Error("Cannot read subprocess diagnostics");
+    if (input_result != 0 && (result == 0 || input_result != 128 + SIGPIPE))
+      throw Error("Input subcommand failed (exit " + std::to_string(input_result) + "): " + stdin_command.front());
     if (interrupted) throw Error("Interrupted");
     if (stalled) throw SubcommandError("Subcommand made no CPU or I/O progress: " + executable, 75);
     if (result != 0) throw SubcommandError("Subcommand failed (exit " + std::to_string(result) + "): " +
                                           (arguments.empty() ? executable : arguments[0]), result);
   } catch (...) {
     finish_watch();
-    if (active_child == pid) { kill(-pid, SIGTERM); wait_child(pid); active_child = -1; }
+    if (active_child > 0) kill(-active_child, SIGTERM);
+    active_child = -1;
+    if (pid > 0) wait_child(pid);
+    if (producer > 0) wait_child(producer);
     free(line);
     if (stream) fclose(stream);
     throw;
@@ -351,7 +392,7 @@ void run_parallel(const std::string &executable, size_t command_count, size_t pa
           const int log = open(command.log_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
           if (log < 0 || dup2(log, STDOUT_FILENO) < 0 || dup2(log, STDERR_FILENO) < 0) _exit(126);
           if (log > STDERR_FILENO) close(log);
-          setenv("MEGAHIT_HUMAN_READABLE_OUTPUT", "0", 1);
+          setenv("KLONG_HUMAN_READABLE_OUTPUT", "0", 1);
           execv(executable.c_str(), argv.data());
           _exit(127);
         }

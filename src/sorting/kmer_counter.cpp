@@ -71,7 +71,6 @@ KmerCounter::MemoryStat KmerCounter::Initialize() {
 
   seq_collection.Read(&seq_pkg_, is_reverse);
 
-  seq_pkg_.BuildIndex();
   num_reads = seq_pkg_.seq_count();
   xinfo("{} reads, {} max read length\n", num_reads, seq_pkg_.max_length());
 
@@ -81,12 +80,6 @@ KmerCounter::MemoryStat KmerCounter::Initialize() {
                                kBitsPerEdgeWord);
   xinfo("{} words per substring, {} words per edge\n", words_per_substr_,
         words_per_edge_);
-
-  // --- malloc read first_in / last_out ---
-  first_0_out_ =
-      std::vector<AtomicWrapper<uint32_t>>(seq_pkg_.seq_count(), 0xFFFFFFFFU);
-  last_0_in_ =
-      std::vector<AtomicWrapper<uint32_t>>(seq_pkg_.seq_count(), 0xFFFFFFFFU);
 
   // --- initialize stat ---
   edge_counter_.SetNumThreads(opt_.n_threads);
@@ -98,16 +91,11 @@ KmerCounter::MemoryStat KmerCounter::Initialize() {
   edge_writer_.SetNumBuckets(kNumBuckets);
   edge_writer_.InitFiles();
 
-  int64_t memory_for_data = seq_pkg_.size_in_byte() +
-                            +seq_pkg_.seq_count() * sizeof(first_0_out_[0]) *
-                                2  // first_in0 & last_out0
-                            + edge_counter_.size_in_byte();  // edge_counting
-
   return {
       num_reads,
-      memory_for_data,
-      words_per_substr_ + 2,
-      2,
+      seq_pkg_.size_in_byte() + edge_counter_.size_in_byte(),
+      words_per_substr_,
+      0,
   };
 }
 
@@ -207,54 +195,29 @@ void KmerCounter::Lv1FillOffsets(OffsetFiller &filler, int64_t seq_from,
 
 void KmerCounter::Lv2ExtractSubString(OffsetFetcher &fetcher,
                                       SubstrPtr substr_ptr) {
+  const unsigned length = opt_.k + 1;
   while (fetcher.HasNext()) {
-    int64_t full_offset = fetcher.Next();
-    auto seq_view = seq_pkg_.GetSeqViewByOffset(full_offset >> 1u);
-    unsigned strand = full_offset & 1;
-    unsigned offset = (full_offset >> 1) - seq_view.full_offset_in_pkg();
-    unsigned num_chars_to_copy = opt_.k + 1;
-
-    unsigned read_length = seq_view.length();
-    auto ptr_and_offset = seq_view.raw_address();
-    unsigned start_offset = ptr_and_offset.second;
-    unsigned words_this_seq = DivCeiling(start_offset + read_length, 16);
-    const uint32_t *read_p = ptr_and_offset.first;
-
-    unsigned char prev, next;
-
-    if (offset > 0) {
-      prev = seq_view.base_at(offset - 1);
+    const uint64_t full_offset = fetcher.Next();
+    const auto base_offset = full_offset >> 1u;
+    // The scan emits only windows that fit inside a read.
+    assert(base_offset + length <= seq_pkg_.base_count());
+    const auto address = seq_pkg_.GetRawAddressByOffset(base_offset);
+    const unsigned words_in_window =
+        DivCeiling(address.second + length, SeqPackage::kBasesPerWord);
+    if ((full_offset & 1u) == 0) {
+      CopySubstring(substr_ptr, address.first, address.second, length, 1,
+                    words_in_window, words_per_substr_);
     } else {
-      prev = kSentinelValue;
+      CopySubstringRC(substr_ptr, address.first, address.second, length, 1,
+                      words_in_window, words_per_substr_);
     }
-
-    if (offset + opt_.k + 1 < read_length) {
-      next = seq_view.base_at(offset + opt_.k + 1);
-    } else {
-      next = kSentinelValue;
-    }
-    uint64_t read_info;
-    if (strand == 0) {
-      CopySubstring(substr_ptr, read_p, offset + start_offset,
-                    num_chars_to_copy, 1, words_this_seq, words_per_substr_);
-      read_info = (full_offset << 6) | (prev << 3) | next;
-    } else {
-      CopySubstringRC(substr_ptr, read_p, offset + start_offset,
-                      num_chars_to_copy, 1, words_this_seq, words_per_substr_);
-      read_info =
-          (full_offset << 6) |
-          ((next == kSentinelValue ? kSentinelValue : (3 - next)) << 3) |
-          (prev == kSentinelValue ? kSentinelValue : (3 - prev));
-    }
-    DecomposeUint64(substr_ptr + words_per_substr_, read_info);
-    substr_ptr += words_per_substr_ + 2;
+    substr_ptr += words_per_substr_;
   }
 }
 
 void KmerCounter::Lv2Postprocess(int64_t start_index, int64_t end_index,
                                  int thread_id, uint32_t *substr_ptr) {
   uint32_t packed_edge[32];
-  int64_t count_prev[5], count_next[5];
 
   int64_t from_;
   int64_t to_;
@@ -264,11 +227,11 @@ void KmerCounter::Lv2Postprocess(int64_t start_index, int64_t end_index,
   for (int64_t i = start_index; i < end_index; i = to_) {
     from_ = i;
     to_ = i + 1;
-    uint32_t *first_item = substr_ptr + i * (words_per_substr_ + 2);
+    uint32_t *first_item = substr_ptr + i * words_per_substr_;
 
     while (to_ < end_index) {
       if (IsDifferentEdges(first_item,
-                           substr_ptr + to_ * (words_per_substr_ + 2),
+                           substr_ptr + to_ * words_per_substr_,
                            words_per_substr_, 1)) {
         break;
       }
@@ -278,95 +241,6 @@ void KmerCounter::Lv2Postprocess(int64_t start_index, int64_t end_index,
 
     int64_t count = to_ - from_;
 
-    // update read's first and last
-
-    memset(count_prev, 0, sizeof(count_prev[0]) * 4);
-    memset(count_next, 0, sizeof(count_next[0]) * 4);
-    bool has_in = false;
-    bool has_out = false;
-
-    for (int64_t j = from_; j < to_; ++j) {
-      auto read_info_ptr =
-          substr_ptr + j * (words_per_substr_ + 2) + words_per_substr_;
-      uint64_t read_info = ComposeUint64(read_info_ptr);
-      int prev_and_next = read_info & ((1 << 6) - 1);
-      count_prev[prev_and_next >> 3]++;
-      count_next[prev_and_next & 7]++;
-    }
-
-    for (int j = 0; j < 4; ++j) {
-      if (count_prev[j] >= opt_.solid_threshold) {
-        has_in = true;
-      }
-
-      if (count_next[j] >= opt_.solid_threshold) {
-        has_out = true;
-      }
-    }
-
-    if (!has_in && count >= opt_.solid_threshold) {
-      for (int64_t j = from_; j < to_; ++j) {
-        auto *read_info_ptr =
-            substr_ptr + j * (words_per_substr_ + 2) + words_per_substr_;
-        int64_t read_info = ComposeUint64(read_info_ptr) >> 6;
-        auto seq_view = seq_pkg_.GetSeqViewByOffset(read_info >> 1);
-        int strand = read_info & 1;
-        uint32_t offset = (read_info >> 1) - seq_view.full_offset_in_pkg();
-
-        if (strand == 0) {
-          // update last
-          uint32_t old_value = last_0_in_[seq_view.id()].v.load(
-              std::memory_order::memory_order_acquire);
-          while ((old_value == kSentinelOffset || old_value < offset) &&
-                 !last_0_in_[seq_view.id()].v.compare_exchange_weak(
-                     old_value, offset, std::memory_order::memory_order_release,
-                     std::memory_order::memory_order_relaxed)) {
-          }
-        } else {
-          // update first
-          offset++;
-          uint32_t old_value = first_0_out_[seq_view.id()].v.load(
-              std::memory_order::memory_order_acquire);
-          while (old_value > offset &&
-                 !first_0_out_[seq_view.id()].v.compare_exchange_weak(
-                     old_value, offset, std::memory_order::memory_order_release,
-                     std::memory_order::memory_order_relaxed)) {
-          }
-        }
-      }
-    }
-
-    if (!has_out && count >= opt_.solid_threshold) {
-      for (int64_t j = from_; j < to_; ++j) {
-        auto *read_info_ptr =
-            substr_ptr + j * (words_per_substr_ + 2) + words_per_substr_;
-        int64_t read_info = ComposeUint64(read_info_ptr) >> 6;
-        auto seq_view = seq_pkg_.GetSeqViewByOffset(read_info >> 1);
-        int strand = read_info & 1;
-        uint32_t offset = (read_info >> 1) - seq_view.full_offset_in_pkg();
-
-        if (strand == 0) {
-          // update first
-          offset++;
-          uint32_t old_value = first_0_out_[seq_view.id()].v.load(
-              std::memory_order::memory_order_acquire);
-          while (old_value > offset &&
-                 !first_0_out_[seq_view.id()].v.compare_exchange_weak(
-                     old_value, offset, std::memory_order::memory_order_release,
-                     std::memory_order::memory_order_relaxed)) {
-          }
-        } else {
-          // update last
-          uint32_t old_value = last_0_in_[seq_view.id()].v.load(
-              std::memory_order::memory_order_acquire);
-          while ((old_value == kSentinelOffset || old_value < offset) &&
-                 !last_0_in_[seq_view.id()].v.compare_exchange_weak(
-                     old_value, offset, std::memory_order::memory_order_release,
-                     std::memory_order::memory_order_relaxed)) {
-          }
-        }
-      }
-    }
     edge_counter_.Add(count, thread_id);
 
     if (count >= opt_.solid_threshold) {
@@ -381,29 +255,6 @@ void KmerCounter::Lv2Postprocess(int64_t start_index, int64_t end_index,
 }
 
 void KmerCounter::Lv0Postprocess() {
-  // --- output reads for mercy ---
-  int64_t num_candidate_reads = 0;
-  int64_t num_has_tips = 0;
-  std::ofstream candidate_file(opt_.output_prefix + ".cand",
-                               std::ofstream::binary | std::ofstream::out);
-
-  for (size_t i = 0; i < seq_pkg_.seq_count(); ++i) {
-    auto first =
-        first_0_out_[i].v.load(std::memory_order::memory_order_relaxed);
-    auto last = last_0_in_[i].v.load(std::memory_order::memory_order_relaxed);
-
-    if (first != kSentinelOffset && last != kSentinelOffset) {
-      ++num_has_tips;
-
-      if (last > first) {
-        ++num_candidate_reads;
-        seq_pkg_.WriteSequences(candidate_file, i, i);
-      }
-    }
-  }
-
-  xinfo("Total number of candidate reads: {} ({})\n", num_candidate_reads,
-        num_has_tips);
   xinfo("Total number of solid edges: {}\n",
         edge_counter_.GetNumSolidEdges(opt_.solid_threshold));
   std::ofstream counting_file(opt_.output_prefix + ".counting");

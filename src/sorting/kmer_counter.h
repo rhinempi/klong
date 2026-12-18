@@ -31,7 +31,6 @@
 #include "edge_counter.h"
 #include "sequence/io/edge/edge_writer.h"
 #include "sequence/sequence_package.h"
-#include "utils/atomic_wrapper.h"
 
 struct KmerCounterOption {
   unsigned k{21};
@@ -44,11 +43,12 @@ struct KmerCounterOption {
 };
 
 class KmerCounter : public BaseSequenceSortingEngine {
+  static constexpr double kAutomaticSortMemoryFraction = 0.75;
+
  public:
-  static const unsigned kSentinelValue = 4;
-  static const uint32_t kSentinelOffset = 4294967295U;
   explicit KmerCounter(const KmerCounterOption &opt)
-      : BaseSequenceSortingEngine(opt.host_mem, opt.mem_flag, opt.n_threads),
+      : BaseSequenceSortingEngine(opt.host_mem, opt.mem_flag, opt.n_threads,
+                                  kAutomaticSortMemoryFraction),
         opt_(opt) {}
   ~KmerCounter() final = default;
 
@@ -77,8 +77,6 @@ class KmerCounter : public BaseSequenceSortingEngine {
                           // (k+1)-mer
   int64_t words_per_substr_{};  // substrings to be sorted by GPU
   SeqPackage seq_pkg_;
-  std::vector<AtomicWrapper<uint32_t>> first_0_out_;
-  std::vector<AtomicWrapper<uint32_t>> last_0_in_;
   // stat
   EdgeMultiplicityRecorder edge_counter_;
   // output

@@ -38,3 +38,5 @@ clang
 sanitizer
 cov
 tsan
+/test_run/
+/GITHUB.txt

@@ -1,7 +1,7 @@
 FROM ubuntu:18.04
 
-COPY . /root/megahit
-WORKDIR /root/megahit
+COPY . /root/klong
+WORKDIR /root/klong
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bzip2 \
@@ -10,11 +10,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     cmake \
     gzip \
     g++ \
-    libgomp1 \
+    libbz2-1.0 \
     libbz2-dev \
+    libgomp1 \
     make \
     patch \
-    python \
     zlib1g-dev && \
     curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs && \
     sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.94.0 && \
@@ -27,8 +27,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     apt-get autoremove --purge -y \
     cmake \
     g++ \
+    libbz2-dev \
     make \
     zlib1g-dev
 
-RUN megahit --test && megahit --test --kmin-1pass
-ENTRYPOINT ["megahit"]
+RUN klong --test && klong --test --kmin-1pass
+ENTRYPOINT ["klong"]

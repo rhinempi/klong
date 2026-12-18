@@ -127,7 +127,8 @@ class EdgeWriter {
 
  private:
   static bool HumanReadableOutputEnabled() {
-    const char *value = std::getenv("MEGAHIT_HUMAN_READABLE_OUTPUT");
+    const char *value = std::getenv("KLONG_HUMAN_READABLE_OUTPUT");
+    if (!value) value = std::getenv("MEGAHIT_HUMAN_READABLE_OUTPUT");
     return value != nullptr && std::strcmp(value, "0") != 0;
   }
 

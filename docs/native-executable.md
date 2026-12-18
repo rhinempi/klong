@@ -1,16 +1,16 @@
 # Native Executable
 
-The installed `megahit` is a compiled Linux ELF executable. Its workflow
+The installed `klong` is a compiled Linux ELF executable. Its workflow
 driver is C++11 and its assembly core is linked directly into the same file.
 It does not execute or link Python, extract a Python launcher, or require a
-separate installed `megahit_core`. Build-time Python is not required either.
-The optional Python test harness and historical `src/megahit` driver remain
-in the source tree for regression comparisons, not production execution.
+separate installed `klong_core`. Build-time Python is not required either.
+The optional regression tests use Python to invoke the native executable and
+its linked tools. The historical Python launcher and packager were retired.
 
 ## Dependencies
 
 Build dependencies are a C/C++11 compiler, CMake 3.5+, OpenMP, zlib development
-headers, bzip2 development headers, Rust/Cargo 1.94, and `patch`. Install Rust with Cargo alongside the system packages.
+headers, bzip2 development headers, Rust/Cargo 1.94 or newer, and `patch`. Install Rust with Cargo alongside the system packages.
 
 ```sh
 sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev
@@ -18,23 +18,25 @@ mkdir -p build
 cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
 cmake --build . -- -j4
-./megahit --version
-./megahit --native-info
+./klong --version
+./klong --native-info
 ```
 
 Normal builds are dynamically linked against standard C/C++ runtime, OpenMP,
-zlib, and bzip2 libraries. "One executable" does not mean a completely static
-binary independent of the OS libraries. `STATIC_BUILD=ON` retains the project's
-static-link option where static dependency libraries are available.
+zlib, and bzip2 libraries. `STATIC_BUILD=ON` retains the static-link option for
+the C++ executable where static dependency libraries are available.
 
-Only `megahit` is installed. `megahit_core` is available as an explicit
+The patched GGCAT helper is embedded in the installed executable and unpacked
+to an owned runtime directory when initial counting needs it. The pinned
+source and edge-weight patch are under `src/vendor/ggcat`. Use `-DBUNDLED_GGCAT=OFF` to build a legacy-only executable.
+`klong_core` is available as an explicit
 development/test build target but the production workflow invokes its own executable with `--core`.
-Native subcommands can also be run as `megahit minimap2 ...`, `megahit flash ...`,
-or `megahit endconsensus ...`.
+Native subcommands can also be run as `klong minimap2 ...`, `klong flash ...`,
+or `klong endconsensus ...`.
 
-The helper is embedded in the installed executable. Cargo fetches locked
-GGCAT dependencies when building from the pinned source archive and patch.
-Set `-DBUNDLED_GGCAT=OFF` for builds that use the legacy counter without Rust.
+New runs write to `./klong_out` by default. To resume an earlier native run
+in the old default directory, use `klong --continue -o megahit_out`.
+The checkpoint format is shared between the two native binaries.
 
 ## Initial Counting and Read Library
 
@@ -45,8 +47,7 @@ records for the existing reduction code. `--count-backend legacy` selects
 the original counter. Older native runs keep their original backend on
 resume. Changing the backend rebuilds counts and downstream stages while
 reusing the read library. Explicit `--kmin-1pass` keeps the native one-pass
-builder on schedules without a reduction phase. The shared first-graph mercy
-mode also uses the legacy counter for its candidate reads. Klong retries an affected
+builder on schedules without a reduction phase. Klong retries an affected
 count with its legacy counter if GGCAT stalls during bucketing or joins.
 
 The selected raw or Lighter-corrected reads and FLASH exports feed both
@@ -74,34 +75,32 @@ FIFOs when constructing the binary read library. FASTA formatting is native.
 
 ## Read Preprocessing
 
-Bundled Lighter corrects FASTQ reads before FLASH. The default is
-`-k 17 auto 0.007`. With `-k KMER auto ALPHA`, each correction job sizes
-its Bloom filters from `ceil(total read bases / (7 / ALPHA))`, counting
-both mates of a paired library. The default alpha corresponds to 1000x
-for this calculation; it is not a coverage measurement for organisms in
-a metagenome. Lighter counts bases during the quality scan and still
-runs the k-mer sampling and trusted-k-mer passes.
+Lighter correction is off by default. Pass `--lighter` to correct FASTQ
+reads before FLASH or binary-library creation. When enabled, the default
+parameters are `-K 17 5000000`. Lighter infers the sampling rate for
+17-mers using a genome size of 5,000,000 bases.
 
-Use `-k KMER GENOME_SIZE ALPHA` to set the filter size and sampling rate
-independently, or `-K KMER GENOME_SIZE` to set a numeric size and have
-Lighter infer alpha from the read data. On `--continue`, omitted options
-preserve the saved values; overrides rerun Lighter and downstream stages
-when correction is enabled.
+Use `-K KMER GENOME_SIZE` to set the k-mer length and numeric genome
+size, or `-k KMER GENOME_SIZE ALPHA` to supply a fixed sampling rate.
+With `-k KMER auto ALPHA`, each correction job sizes its Bloom filters
+from `ceil(total read bases / (7 / ALPHA))`, counting both mates of a
+paired library. On `--continue`, the run retains its saved Lighter
+setting and parameters unless you override them.
 Separate mates are corrected together; an interleaved file or single-end file
 is one job. Lighter does not trim or discard reads. As with FLASH, the driver
 divides the worker budget between concurrent jobs and queues the rest. Each
-Lighter job gets at least two workers, even when MEGAHIT is run with `-t 1`.
-FASTA bypasses correction. Use `--no-lighter` to keep raw reads; use `--lighter`
-to enable correction when resuming older runs that did not use it. Changing
-this option on resume rebuilds the read library and downstream stages.
+Lighter job gets at least two workers, even when Klong is run with `-t 1`.
+FASTA bypasses correction. Use `--no-lighter` to disable correction on a
+previously enabled run. Changing the correction setting on resume rebuilds
+the read library and downstream stages.
 Corrected FASTQs and per-library logs are in `tmp/lighter` under the run's
 scratch directory; `--keep-tmp-files` keeps them after a successful run.
 
 Paired FASTQ input then runs through FLASH before `reads.lib.bin` is built. This is
 enabled by default (`--merge-pairs` remains accepted). Each pair contributes either
 one merged sequence, or its two unmerged mates as separate single-end sequences.
-The mates of a successfully merged pair are not added again. Corrected
-`-r` FASTQ libraries and original single-end FASTA also enter the binary library.
+The mates of a successfully merged pair are not added again. Single-end
+`-r` inputs also enter the binary library.
 
 Each paired library exports gzip FASTA under `OUT_DIR/tmp/flash/`:
 
@@ -143,7 +142,7 @@ The default schedule is reduction at `61`, cut-out extension at `21,31,41`,
 and flanking at `81,101,121,141`. This is equivalent to:
 
 ```sh
-megahit -1 R1.fq.gz -2 R2.fq.gz --merge-pairs -o output \
+klong -1 R1.fq.gz -2 R2.fq.gz --merge-pairs -o output \
   --reduction-k-list 61 --extension-k-list 21,31,41 \
   --flanking-k-list 81,101,121,141
 ```
@@ -166,8 +165,9 @@ instead. Use `--no-local` to disable both methods. `--continue` retains the save
 first-round setting unless you explicitly pass the off flag; in that case it
 rebuilds affected flanking graphs and reuses earlier checkpoints when possible.
 
-Use `--presets 1`, `--presets 2`, or `--presets 3` (`--preset` is an alias)
-to select a k-mer schedule without changing other settings:
+Use `--presets 1`, `--presets 2`, or `--presets 3` to select a k-mer
+schedule. Lighter is off by default in all three presets. Use `--lighter`
+to enable it with any preset.
 
 | Preset | Dataset | Reduction | Extension | Flanking |
 | --- | --- | --- | --- | --- |
@@ -179,9 +179,8 @@ Phase-specific lists override the corresponding preset lists in either CLI
 order. Numbered presets cannot be combined with legacy shared-list flags.
 Preset 3 is selected explicitly; it does not detect or trim short reads.
 
-For compatibility, `--k-list`, `--k-min/--k-max/--k-step`, and the named
-presets `meta-sensitive` and `meta-large` retain their
-shared-list behavior: reduction uses entries <=60 and flanking uses the full list.
+The shared-list options `--k-list` and `--k-min/--k-max/--k-step` use entries
+up to k60 for reduction and the full list for flanking.
 A phase-specific list overrides that phase regardless of CLI option order. When
 choosing a custom schedule without a numbered preset or an explicit flanking anchor mode, include
 `--extension-k-list` to run a separate extension phase; omitting it skips extension.
@@ -190,14 +189,14 @@ All three lists are saved in `options.json`; continuation restores lists not
 overridden on the command line. A new shared list replaces the saved reduction
 and flanking lists unless a phase-specific list is also passed for that phase.
 Older native runs without these fields retain their historical shared-list behavior.
+To resume a native run made with a former named preset, use `--continue`
+with its existing output directory. Klong reads the effective schedule from
+the saved options.
 
-Mercy k-mers are off by default. Pass `--mercy` to add them to the first
-flanking graph only. No new mercy edges are added in reduction, extension,
-or later flanking rounds. The first flanking build uses read-counted edges
-at that k as a lookup for rescue; in consensus-only mode those solid
-read-counted edges are not imported into the graph. Use `--no-mercy` to
-disable rescue explicitly. `--min-count 1` always disables mercy, and
-`--continue` uses the saved setting unless `--mercy` or `--no-mercy` is passed.
+Klong no longer generates mercy k-mers or writes candidate-read files.
+Runs saved with mercy disabled continue from their existing checkpoints.
+If a saved run used mercy, Klong rebuilds the affected graph stages on
+`--continue` and reuses the earlier unaffected work.
 
 ### Experimental End Anchors
 
@@ -212,7 +211,7 @@ output directory and omit the end-anchor and `--anchor-*` options.
 reduction and flanking. For example:
 
 ```sh
-megahit -1 R1.fq.gz -2 R2.fq.gz -o extended \
+klong -1 R1.fq.gz -2 R2.fq.gz -o extended \
   --reduction-k-list 51 --extension-k-list 21,31,41 \
   --flanking-k-list 31,41,61,81,101,121,141 \
   --flanking-consensus-only --keep-tmp-files
@@ -234,7 +233,7 @@ ends in the intermediate flanking graphs, then reintroduces the complete
 contigs for the second-to-last graph:
 
 ```sh
-megahit -1 R1.fq.gz -2 R2.fq.gz -o anchored \
+klong -1 R1.fq.gz -2 R2.fq.gz -o anchored \
   --reduction-k-list 31,41,51 --flanking-end-anchors \
   --flanking-consensus-only --keep-tmp-files
 ```
@@ -245,7 +244,7 @@ less. There is no artificial join.
 The unsplit long contigs are saved in `kN.cut-out.contigs.fa` alongside
 their source assembly. Each FASTA passed to SdBG has a matching `.info` file.
 
-For the second-to-last flanking graph, MEGAHIT pools the full contigs from
+For the second-to-last flanking graph, Klong pools the full contigs from
 all preceding flanking assemblies and the reduction assembly that seeded
 flanking, if present. The pool, including short contigs, goes into
 `kN.last-assembly.contigs.fa`, where `N` is the second-to-last flanking k.
@@ -407,7 +406,7 @@ reads with valid outward base votes and is used for multiplicity.
 
 The consensus engine uses the workflow CPU count for SAM ranges and bounded
 parallel consensus calling; ordered output is byte-identical across thread
-counts. Standalone syntax is `megahit endconsensus -t N ends.fa extended.fa
+counts. Standalone syntax is `klong endconsensus -t N ends.fa extended.fa
 stats.tsv input.sam ...` (omit `-t` for one worker). See
 [consensus details](contig-end-consensus.md) for memory behavior and measurements.
 
@@ -452,7 +451,7 @@ Native runs write `options.json` with `workflow_driver: native-cpp-v1` and
 times, then reuses completed stages with existing outputs:
 
 ```sh
-megahit --continue -o OUT_DIR
+klong --continue -o OUT_DIR
 ```
 
 Explicit options override saved values; omitted options keep their saved values.
@@ -461,11 +460,11 @@ invalidate completed stages. Changes that affect assembly results invalidate
 dependent checkpoints, even when the previous run finished. For example:
 
 ```sh
-megahit --continue -o OUT_DIR -t 16 --flanking-k-list 81,101,121,141,161 --prune-depth 1
+klong --continue -o OUT_DIR -t 16 --flanking-k-list 81,101,121,141,161 --prune-depth 1
 ```
 
 Changing the final flanking k can also change the minimum standalone contig
-length in earlier assembly rounds. MEGAHIT reruns those rounds if that threshold
+length in earlier assembly rounds. Klong reruns those rounds if that threshold
 changes. Use a fresh output directory to change read libraries or move the
 temporary workspace.
 

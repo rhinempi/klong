@@ -74,9 +74,9 @@ void BaseSequenceSortingEngine::AdjustMemory() {
   const int64_t lv2_bytes_per_item = meta_.words_per_lv2 * sizeof(uint32_t);
   std::pair<int64_t, int64_t> n_items;
 
-  auto min_memory_required = meta_.memory_for_data +
-                             min_lv1_items * kLv1BytePerItem +
-                             max_bucket_size * +lv2_bytes_per_item;
+  const int64_t min_sort_memory = min_lv1_items * kLv1BytePerItem +
+                                  max_bucket_size * lv2_bytes_per_item;
+  const int64_t min_memory_required = meta_.memory_for_data + min_sort_memory;
   xinfo("Minimum memory required: {} bytes\n", min_memory_required);
 
   if (min_memory_required > host_mem_) {
@@ -93,6 +93,11 @@ void BaseSequenceSortingEngine::AdjustMemory() {
     est_lv1_items = std::max(est_lv1_items, max_bucket_size);
     int64_t mem_needed =
         est_lv1_items * kLv1BytePerItem + est_lv2_items * lv2_bytes_per_item;
+    if (automatic_sort_memory_fraction_ < 1.0) {
+      const auto target = static_cast<int64_t>(mem_needed *
+                                              automatic_sort_memory_fraction_);
+      mem_remained = std::min(mem_remained, std::max(min_sort_memory, target));
+    }
     if (mem_needed > mem_remained) {
       n_items =
           AdjustItemNumbers(mem_remained, lv2_bytes_per_item, min_lv1_items,

@@ -88,6 +88,7 @@ static ko_longopt_t long_options[] = {
 	{ "spsc-scale",     ko_required_argument, 363 },
 	{ "spsc0",          ko_required_argument, 364 },
 	{ "sam-outward-only", ko_no_argument,    365 },
+	{ "sam-outward-targets", ko_required_argument, 366 },
 	{ "dbg-seed-occ",   ko_no_argument,       501 },
 	{ "help",           ko_no_argument,       'h' },
 	{ "max-intron-len", ko_required_argument, 'G' },
@@ -139,6 +140,7 @@ int main(int argc, char *argv[])
 	int i, c, n_threads = 3, n_parts, old_best_n = -1;
 	float spsc_scale = 0.7f;
 	char *fnw = 0, *rg = 0, *fn_bed_junc = 0, *fn_bed_jump = 0, *fn_bed_pass1 = 0, *fn_spsc = 0, *s, *alt_list = 0;
+	const char *sam_targets = 0;
 	FILE *fp_help = stderr;
 	mm_idx_reader_t *idx_rdr;
 	mm_idx_t *mi;
@@ -246,6 +248,7 @@ int main(int argc, char *argv[])
 		else if (c == 341) opt.junc_bonus = atoi(o.arg); // --junc-bonus
 		else if (c == 342) opt.flag |= MM_F_SAM_HIT_ONLY; // --sam-hit-only
 		else if (c == 365) opt.flag |= MM_F_SAM_OUTWARD_ONLY | MM_F_SAM_HIT_ONLY;
+		else if (c == 366) sam_targets = o.arg;
 		else if (c == 343) opt.chain_gap_scale = atof(o.arg); // --chain-gap-scale
 		else if (c == 351) opt.chain_skip_scale = atof(o.arg); // --chain-skip-scale
 		else if (c == 344) alt_list = o.arg; // --alt
@@ -394,6 +397,7 @@ int main(int argc, char *argv[])
 		fprintf(fp_help, "  Input/Output:\n");
 		fprintf(fp_help, "    -a           output in the SAM format (PAF by default)\n");
 		fprintf(fp_help, "    --sam-outward-only  emit primary SAM alignments with soft clips extending past a reference end\n");
+		fprintf(fp_help, "    --sam-outward-targets FILE  write aligned reference names and lengths to FILE in place of @SQ lines\n");
 		fprintf(fp_help, "    -o FILE      output alignments to FILE [stdout]\n");
 		fprintf(fp_help, "    -L           write CIGAR with >65535 ops at the CG tag\n");
 		fprintf(fp_help, "    -R STR       SAM read group line in a format like '@RG\\tID:foo\\tSM:bar' []\n");
@@ -424,6 +428,10 @@ int main(int argc, char *argv[])
 	if ((opt.flag & MM_F_SAM_OUTWARD_ONLY) &&
 	    (!(opt.flag & MM_F_OUT_SAM) || (opt.flag & MM_F_FRAG_MODE) || opt.split_prefix)) {
 		fprintf(stderr, "[ERROR] --sam-outward-only requires -a --frag=no without --split-prefix\n");
+		return 1;
+	}
+	if (sam_targets && (!(opt.flag & MM_F_SAM_OUTWARD_ONLY) || argc - o.ind < 2)) {
+		fprintf(stderr, "[ERROR] --sam-outward-targets requires --sam-outward-only and query files\n");
 		return 1;
 	}
 	if ((opt.flag & MM_F_SR) && (opt.flag & MM_F_FRAG_MODE) && argc - o.ind > 3) {
@@ -459,7 +467,7 @@ int main(int argc, char *argv[])
 		if ((opt.flag & MM_F_OUT_SAM) && idx_rdr->n_parts == 1) {
 			if (mm_idx_reader_eof(idx_rdr)) {
 				if (opt.split_prefix == 0)
-					ret = mm_write_sam_hdr(mi, rg, MM_VERSION, argc, argv);
+					ret = mm_write_sam_hdr(sam_targets ? 0 : mi, rg, MM_VERSION, argc, argv);
 				else
 					ret = mm_write_sam_hdr(0, rg, MM_VERSION, argc, argv);
 			} else {
@@ -504,6 +512,15 @@ int main(int argc, char *argv[])
 			continue; // no query files
 		}
 		ret = 0;
+		if (sam_targets) {
+			opt.sam_used_refs = (uint8_t*)calloc(((size_t)mi->n_seq + 7) / 8, 1);
+			if (mi->n_seq && !opt.sam_used_refs) {
+				fprintf(stderr, "[ERROR] failed to allocate SAM reference bitmap\n");
+				mm_idx_destroy(mi);
+				mm_idx_reader_close(idx_rdr);
+				return 1;
+			}
+		}
 		if (!(opt.flag & MM_F_FRAG_MODE)) {
 			for (i = o.ind + 1; i < argc; ++i) {
 				ret = mm_map_file(mi, argv[i], &opt, n_threads);
@@ -512,6 +529,30 @@ int main(int argc, char *argv[])
 		} else {
 			ret = mm_map_file_frag(mi, argc - (o.ind + 1), (const char**)&argv[o.ind + 1], &opt, n_threads);
 		}
+		if (sam_targets && ret >= 0) {
+			FILE *targets = fopen(sam_targets, "w");
+			if (!targets) ret = -1;
+			else {
+				uint32_t rid;
+				uint64_t header_size = 0;
+				for (rid = 0; rid < mi->n_seq; ++rid) {
+					if (!(opt.sam_used_refs[rid / 8] & (1U << (rid % 8)))) continue;
+					int written = fprintf(targets, "%s\t%u\n", mi->seq[rid].name, mi->seq[rid].len);
+					if (written < 0) { ret = -1; break; }
+					// samtools adds the @SQ, SN: and LN: fields to each entry.
+					header_size += (uint64_t)written + 10;
+					if (header_size > INT32_MAX - 1048576) {
+						fprintf(stderr, "[ERROR] used-reference header exceeds the BAM header limit\n");
+						ret = -1;
+						break;
+					}
+				}
+				if (fclose(targets) != 0) ret = -1;
+			}
+			if (ret < 0) fprintf(stderr, "[ERROR] failed to write SAM target dictionary '%s'\n", sam_targets);
+		}
+		free(opt.sam_used_refs);
+		opt.sam_used_refs = 0;
 		mm_idx_destroy(mi);
 		if (ret < 0) {
 			fprintf(stderr, "ERROR: failed to map the query file\n");

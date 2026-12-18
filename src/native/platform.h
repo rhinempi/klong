@@ -43,7 +43,9 @@ void read_fasta(const std::string &path,
                 const std::function<void(const std::string &, const std::string &)> &record);
 void run(const std::string &executable, const std::vector<std::string> &arguments,
          const std::function<void(const std::string &)> &stderr_line,
-         const std::string &stdout_path = "", bool watch_idle = false);
+         const std::string &stdout_path = "",
+         const std::vector<std::string> &stdin_command = {},
+         bool watch_idle = false);
 struct LoggedCommand {
   std::vector<std::string> arguments;
   std::string log_path;

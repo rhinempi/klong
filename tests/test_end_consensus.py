@@ -1,14 +1,10 @@
 import csv
-import json
 import os
 from pathlib import Path
 import random
 import subprocess
 import tempfile
 import unittest
-from unittest import mock
-
-from test_flash import load_launcher
 
 CORE = os.environ.get('MEGAHIT_TEST_CORE')
 
@@ -21,6 +17,68 @@ def sam_record(name, sequence, cigar, reference='ref', position=1, flag=0):
 def fasta_sequences(path):
     lines = Path(path).read_text().splitlines()
     return {header[1:].split()[0]: seq for header, seq in zip(lines[::2], lines[1::2])}
+
+
+@unittest.skipUnless(CORE, 'set MEGAHIT_TEST_CORE to the reference-sort-enabled core')
+class ReferenceSortTest(unittest.TestCase):
+    def test_total_budget_is_capped_independent_of_sorter_threads(self):
+        header = '@SQ\tSN:ref\tLN:10\n'
+        for options, ceiling in [([], 61440), (['-t', '128'], 61440),
+                                 (['--memory-mib', '128', '-t', '4'], 128)]:
+            with self.subTest(options=options):
+                result = subprocess.run([CORE, 'refsort', *options], input=header,
+                                        capture_output=True, text=True, check=True)
+                self.assertRegex(result.stderr, r'threads, \d+ MiB budget')
+                budget = int(result.stderr.split()[3])
+                self.assertGreaterEqual(budget, 8)
+                self.assertLessEqual(budget, ceiling)
+        above_cap = subprocess.run([CORE, 'refsort', '--memory-mib', '61441'], input=header,
+                                   capture_output=True, text=True)
+        self.assertNotEqual(above_cap.returncode, 0)
+        self.assertIn('must be between 8 and 61440 MiB', above_cap.stderr)
+
+    def test_header_order_and_unchanged_alignment_records(self):
+        header = '@HD\tVN:1.6\tSO:coordinate\tSS:coordinate:test\n@SQ\tSN:z\tLN:10\n@SQ\tSN:a\tLN:10\n'
+        rows = [sam_record('one', 'A', '1M', reference='a'),
+                sam_record('two', 'T', '1M', reference='z', position=8),
+                sam_record('three', 'C', '1M', reference='z', position=1),
+                sam_record('unmapped', 'C', '*', reference='*', position=0, flag=4)]
+        result = subprocess.run([CORE, 'refsort', '-t', '4'], input=header + ''.join(rows),
+                                capture_output=True, text=True, check=True)
+        lines = result.stdout.splitlines()
+        self.assertEqual(lines[:3], ['@HD\tVN:1.6\tSO:unsorted\tGO:reference', *header.splitlines()[1:]])
+        self.assertEqual([line.split('\t')[2] for line in lines[3:]], ['z', 'z', 'a', '*'])
+        self.assertCountEqual(lines[3:], [line.rstrip('\n') for line in rows])
+
+    def test_spill_matches_in_memory_grouping(self):
+        with tempfile.TemporaryDirectory(prefix='klong-refsort-') as name:
+            root = Path(name)
+            source = root / 'reads.sam'
+            row_a = sam_record('same', 'A' * 144, '144M', reference='a')
+            row_z = sam_record('same', 'C' * 144, '144M', reference='z')
+            with source.open('w') as stream:
+                stream.write('@SQ\tSN:z\tLN:150\n@SQ\tSN:a\tLN:150\n')
+                for i in range(60):
+                    stream.write((row_a + row_z) * 1000)
+            outputs = []
+            for mib in ('8', '128'):
+                output = root / f'{mib}.sam'
+                with source.open('rb') as reads, output.open('wb') as sorted_reads:
+                    result = subprocess.run([CORE, 'refsort', '-t', '4', '--memory-mib', mib, '--tmp-dir', root],
+                                            stdin=reads, stdout=sorted_reads, stderr=subprocess.PIPE, check=True)
+                outputs.append(output.read_bytes())
+                if mib == '8':
+                    self.assertRegex(result.stderr, rb'[1-9][0-9]* spilled runs')
+                else:
+                    self.assertIn(b'0 spilled runs', result.stderr)
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertFalse(list(root.glob('klong-refsort-*')))
+
+    def test_missing_reference_header_is_reported(self):
+        result = subprocess.run([CORE, 'refsort'], input=sam_record('read', 'A', '1M'),
+                                capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Unknown SAM reference ref', result.stderr)
 
 
 @unittest.skipUnless(CORE, 'set MEGAHIT_TEST_CORE to the consensus-enabled core')
@@ -50,6 +108,25 @@ class NativeConsensusTest(unittest.TestCase):
 
     def snapshot(self):
         return (self.output.read_bytes(), Path(str(self.output) + '.info').read_bytes(), self.stats.read_bytes())
+
+    def test_reference_sorted_stream_matches_independent_reads(self):
+        refs = {'left|start': 'ACGT', 'no_alignment': 'ACGT', 'right|end': 'ACGT'}
+        self.reference.write_text(''.join(f'>{name}\n{seq}\n' for name, seq in refs.items()))
+        left = sam_record('duplicate', 'GACGT', '1S4M', reference='left|start', flag=16)
+        right = sam_record('duplicate', 'ACGTA', '4M1S', reference='right|end')
+        sam = self.root / 'unsorted.sam'
+        sam.write_text(right + left + right)
+        args = [CORE, 'endconsensus', '--independent-reads',
+                str(self.reference), str(self.output), str(self.stats)]
+        subprocess.run(args + [str(sam)], check=True, capture_output=True)
+        expected = self.snapshot()
+        sorted_args = args[:2] + ['--reference-sorted'] + args[2:] + ['-']
+        subprocess.run(sorted_args, input=left + right + right, text=True, check=True, capture_output=True)
+        self.assertEqual(self.snapshot(), expected)
+        self.assertIn(b'no_alignment\t4\t0\t0\t0\t0\t0\n', expected[2])
+        result = subprocess.run(sorted_args, input=right + left, text=True, capture_output=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SAM references must appear in FASTA order', result.stderr)
 
     def test_parallel_matches_serial_across_query_boundaries_and_libraries(self):
         sequence = 'ACGT' * 24
@@ -242,176 +319,3 @@ class NativeConsensusTest(unittest.TestCase):
     def test_unknown_reference_is_rejected(self):
         result = self.run_engine([sam_record('r', 'ACGT', '4M', reference='wrong')], check=False)
         self.assertNotEqual(result.returncode, 0)
-
-
-@unittest.skipUnless(CORE, 'set MEGAHIT_TEST_CORE to the consensus-enabled core')
-class ConsensusWorkflowTest(unittest.TestCase):
-    def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix='megahit-consensus-workflow-')
-        self.addCleanup(self.temp.cleanup)
-        self.root = Path(self.temp.name)
-        self.launcher = load_launcher()
-        self.opt = self.launcher.opt
-        self.opt.out_dir = str(self.root)
-        self.opt.temp_dir = str(self.root / 'tmp')
-        self.opt.merge_pairs = True
-        self.launcher.software_info.megahit_core = str(Path(CORE).resolve())
-        self.launcher.run_sub_command = lambda cmd, *args, **kwargs: subprocess.run(
-            cmd, capture_output=True, text=True, check=True)
-        self.reference = Path(self.launcher.contig_ends_path(59))
-        self.reference.parent.mkdir(parents=True)
-        self.reference.write_text('>ref\nACGT\n')
-        self.mapping = self.reference.parent / 'flank_mapping'
-        self.mapping.mkdir()
-        self.sam = self.mapping / 'library.0.sam'
-        self.sam.write_text('@SQ\tSN:ref\tLN:4\n' + sam_record('a', 'ACGTA', '4M1S'))
-        (self.mapping / 'mapping.json').write_text(json.dumps({
-            'configuration': {'reference': self.launcher.file_signature(str(self.reference))},
-            'outputs': [str(self.sam)]}))
-        self.output = self.reference.parent / 'k59.contig_ends.extended.fa'
-
-    def test_workflow_and_cleanup(self):
-        self.assertEqual(self.launcher.extend_contig_ends(59), str(self.output))
-        self.launcher.remove_temporary_files()
-        self.assertEqual(fasta_sequences(self.output)['ref'], 'ACGTA')
-        self.assertTrue((self.mapping / 'consensus.tsv').is_file())
-        self.assertTrue((self.mapping / 'consensus.json').is_file())
-
-    def test_resume_reuses_consensus(self):
-        self.launcher.extend_contig_ends(59)
-        self.launcher.check_point._logged_checkpoint = 100
-        with mock.patch.object(self.launcher, 'run_sub_command', side_effect=AssertionError('Consensus reran')):
-            self.launcher.extend_contig_ends(59)
-
-    def test_changed_sam_rebuilds_consensus(self):
-        self.launcher.extend_contig_ends(59)
-        with self.sam.open('a') as dest:
-            dest.write(sam_record('g1', 'ACGTG', '4M1S') + sam_record('g2', 'ACGTG', '4M1S'))
-        self.launcher.check_point._logged_checkpoint = 100
-        self.launcher.extend_contig_ends(59)
-        self.assertEqual(fasta_sequences(self.output)['ref'], 'ACGTG')
-
-    def test_truncated_output_is_rebuilt(self):
-        self.launcher.extend_contig_ends(59)
-        self.output.write_text('')
-        self.launcher.check_point._logged_checkpoint = 100
-        self.launcher.extend_contig_ends(59)
-        self.assertEqual(fasta_sequences(self.output)['ref'], 'ACGTA')
-
-    def test_empty_consensus_is_a_valid_cached_result(self):
-        self.sam.write_text('@SQ\tSN:ref\tLN:4\n')
-        self.launcher.extend_contig_ends(59)
-        self.assertEqual(self.output.read_text(), '')
-        self.assertEqual(Path(str(self.output) + '.info').read_text(), '0 0\n')
-        self.launcher.check_point._logged_checkpoint = 100
-        with mock.patch.object(self.launcher, 'run_sub_command', side_effect=AssertionError('Consensus reran')):
-            self.launcher.extend_contig_ends(59)
-
-    def test_missing_info_is_rebuilt(self):
-        self.launcher.extend_contig_ends(59)
-        Path(str(self.output) + '.info').unlink()
-        self.launcher.check_point._logged_checkpoint = 100
-        self.launcher.extend_contig_ends(59)
-        self.assertEqual(Path(str(self.output) + '.info').read_text(), '1 5\n')
-
-    def test_local_stage_publishes_consensus_and_info(self):
-        self.launcher.check_point.set_file(str(self.root / 'checkpoints.txt'))
-        with mock.patch.object(self.launcher, 'extract_contig_ends'), mock.patch.object(self.launcher, 'map_merged_reads'):
-            self.launcher.local_assemble(59, 79)
-        local = self.root / 'intermediate_contigs/k59.local.fa'
-        self.assertEqual(local.read_bytes(), self.output.read_bytes())
-        self.assertEqual(Path(str(local) + '.info').read_text(), '1 5\n')
-
-    def test_local_stage_without_merged_reads_clears_legacy_local(self):
-        self.opt.merge_pairs = False
-        self.launcher.check_point.set_file(str(self.root / 'checkpoints.txt'))
-        local = self.root / 'intermediate_contigs/k59.local.fa'
-        local.parent.mkdir()
-        local.write_text('>legacy\nACGT\n')
-        Path(str(local) + '.info').write_text('1 4\n')
-        with mock.patch.object(self.launcher, 'run_sub_command', side_effect=AssertionError('Legacy assembler called')):
-            self.launcher.local_assemble(59, 79)
-        self.assertEqual(local.read_text(), '')
-        self.assertEqual(Path(str(local) + '.info').read_text(), '0 0\n')
-
-    def test_legacy_v1_completion_record_does_not_reuse_old_outputs(self):
-        self.launcher.extend_contig_ends(59)
-        marker = self.mapping / 'consensus.json'
-        state = json.loads(marker.read_text())
-        state['algorithm'] = 'outward-plurality-v1'
-        marker.write_text(json.dumps(state))
-        self.launcher.check_point._logged_checkpoint = 100
-        with mock.patch.object(self.launcher, 'run_sub_command', wraps=self.launcher.run_sub_command) as run:
-            self.launcher.extend_contig_ends(59)
-        self.assertEqual(run.call_count, 1)
-
-    def test_graph_builder_accepts_consensus_local_fasta_and_info(self):
-        rng = random.Random(71)
-        sequence = ''.join(rng.choice('ACGT') for _ in range(300))
-        self.reference.write_text('>ref\n' + sequence + '\n')
-        self.sam.write_text('@SQ\tSN:ref\tLN:300\n' +
-                            ''.join(sam_record('r' + str(i), sequence[-50:] + 'A', '50M1S', position=251)
-                                    for i in range(5)))
-        (self.mapping / 'mapping.json').write_text(json.dumps({
-            'configuration': {'reference': self.launcher.file_signature(str(self.reference))},
-            'outputs': [str(self.sam)]}))
-        self.opt.memory = 100000000
-        self.opt.num_cpu_threads = 2
-        self.opt.keep_tmp_files = True
-        self.launcher.check_point.set_file(str(self.root / 'checkpoints.txt'))
-        with mock.patch.object(self.launcher, 'extract_contig_ends'), mock.patch.object(self.launcher, 'map_merged_reads'):
-            self.launcher.local_assemble(59, 79)
-        original = self.root / 'intermediate_contigs/k59.contigs.fa'
-        original.write_text('>original flag=0 multi=1\n' + sequence + '\n')
-        Path(str(original) + '.info').write_text('1 300\n')
-        bubble = original.with_name('k59.bubble_seq.fa')
-        bubble.write_text('')
-        Path(str(bubble) + '.info').write_text('0 0\n')
-        self.launcher.build_graph(79, 59)
-        self.assertEqual((self.root / 'intermediate_contigs/k59.local.fa.info').read_text(), '1 301\n')
-        self.assertTrue((self.root / 'tmp/k79/79.sdbg_info').is_file())
-        assembled = self.root / 'assembled'
-        subprocess.run([CORE, 'assemble', '-s', str(self.root / 'tmp/k79/79'), '-o', str(assembled),
-                        '-t', '2', '--prune_level', '0', '--bubble_level', '0', '--merge_len', '0',
-                        '--max_tip_len', '0', '--min_standalone', '0'],
-                       capture_output=True, text=True, check=True)
-        sequences = list(fasta_sequences(str(assembled) + '.contigs.fa').values())
-        expected = sequence + 'A'
-        reverse = expected.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
-        self.assertTrue(expected in sequences or reverse in sequences)
-        headers = Path(str(assembled) + '.contigs.fa').read_text().splitlines()[::2]
-        self.assertTrue(headers)
-        self.assertTrue(all(' multi=5.0000 ' in header for header in headers))
-
-    def test_no_local_excludes_existing_local_file_from_graph_command(self):
-        self.opt.no_local = True
-        self.opt.memory = 100000000
-        self.opt.num_cpu_threads = 2
-        self.launcher.check_point.set_file(str(self.root / 'checkpoints.txt'))
-        local = self.root / 'intermediate_contigs/k59.local.fa'
-        local.parent.mkdir()
-        local.write_text('>old flag=0 multi=1\nACGT\n')
-        Path(str(local) + '.info').write_text('1 4\n')
-        graph_dir = self.root / 'tmp/k79'
-        graph_dir.mkdir()
-        (graph_dir / '79.edges.0').write_bytes(b'edge')
-        with mock.patch.object(self.launcher, 'run_sub_command') as run:
-            self.launcher.build_graph(79, 59)
-        self.assertNotIn('--local_contig', run.call_args[0][0])
-
-    def test_stale_reference_is_rejected(self):
-        self.reference.write_text('>ref\nACGTA\n')
-        with self.assertRaises(self.launcher.Usage):
-            self.launcher.extend_contig_ends(59)
-
-    def test_bad_sam_does_not_publish_consensus(self):
-        self.sam.write_text(sam_record('bad', 'ACGT', '3M'))
-        with self.assertRaises(subprocess.CalledProcessError):
-            self.launcher.extend_contig_ends(59)
-        self.assertFalse(self.output.exists())
-        self.assertFalse((self.mapping / 'consensus.json').exists())
-        self.assertFalse(Path(str(self.output) + '.tmp').exists())
-
-
-if __name__ == '__main__':
-    unittest.main()

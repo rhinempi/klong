@@ -9,8 +9,8 @@ short-contig overlap mode.
 The merge stage supports two interchangeable exact-overlap dictionaries:
 
 ```sh
-megahit --core prefixbf --mode merge --merge_index fm [edge and contig inputs]
-megahit --core prefixbf --mode merge --merge_index hash [edge and contig inputs]
+klong --core prefixbf --mode merge --merge_index fm [edge and contig inputs]
+klong --core prefixbf --mode merge --merge_index hash [edge and contig inputs]
 ```
 
 Hash remains the default: measurements below do not justify a blanket switch to
@@ -96,7 +96,7 @@ remains competitive; BWT indexes are not inherently faster for this workload.
 Reproduce the synthetic comparison with the optional Python test harness:
 
 ```sh
-python3 tests/benchmark_merge_index.py --core build/megahit_core \
+python3 tests/benchmark_merge_index.py --core build/klong_core \
   --work-dir /tmp/merge-index-benchmark --queries 100000 --edges 500000 \
   --threads 1,8 --repeats 3
 ```

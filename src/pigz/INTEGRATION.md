@@ -11,7 +11,7 @@ Only the standard compression implementation is built (`NOZOPFLI`); optional
 level-11 Zopfli sources are not required for the workflow's level-1 gzip.
 
 With `BUNDLED_PIGZ=ON` (default), the native build compiles pigz in an isolated CMake
-sub-build and embeds its executable as bytes in the compiled MEGAHIT ELF. The
+sub-build and embeds its executable as bytes in the compiled Klong ELF. The
 assembly core is linked directly, not extracted. No download,
 system installation, administrator privileges, or system pigz are required.
 The sub-build uses the main C compiler and zlib paths. `STATIC_BUILD=ON` is
@@ -20,7 +20,7 @@ Configuration uses an absolute positional source path from inside the build
 directory, supporting CMake 3.5+ without the newer `-S`/`-B` options.
 
 Compiler, linker, or configuration failure emits a warning but does not fail
-MEGAHIT compilation. A stale executable is discarded before trying the build.
+Klong compilation. A stale executable is discarded before trying the build.
 The resulting executable then uses native C zlib gzip, even if PATH contains pigz.
 Use `-DBUNDLED_PIGZ=OFF` to deliberately omit the optional compressor.
 
@@ -30,5 +30,6 @@ selects only that bundled executable. For `-t 1`, or when the bundle is absent/u
 is used. System PATH is not searched. A runtime compression error remains an
 error, not a silent fallback; partial output is removed and not published.
 
-Production builds use `cmake/embed_native_pigz.cmake`, not Python. The older
-Python packaging helpers remain only for historical regression tests.
+Production builds use `cmake/embed_native_pigz.cmake`. The build tests cover
+both bundled pigz and the native zlib fallback. Runtime compression tests call
+the same FASTQ converter as the workflow.

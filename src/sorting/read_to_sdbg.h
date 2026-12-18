@@ -41,13 +41,11 @@ struct Read2SdbgOption {
   std::string read_lib_file;
   std::string output_prefix{"out"};
   int mem_flag{1};
-  bool need_mercy{false};
 };
 
 struct SeqPkgWithSolidMarker {
   SeqPackage package;
   AtomicBitVector is_solid;  // mark <read_id, offset> is solid
-  int n_mercy_files;
 };
 
 class Read2SdbgS1 : public BaseSequenceSortingEngine {
@@ -83,7 +81,6 @@ class Read2SdbgS1 : public BaseSequenceSortingEngine {
   // stat-stage1
   EdgeMultiplicityRecorder edge_counter_;
   // output-stage1
-  std::vector<FILE *> mercy_files_;
 };
 
 class Read2SdbgS2 : public BaseSequenceSortingEngine {

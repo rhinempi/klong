@@ -21,17 +21,14 @@
 
 #include "seq_to_sdbg.h"
 
-#include <omp.h>
-#include <deque>
-#include <stdexcept>
+#include <fstream>
 #include <string>
 #include <vector>
 
 #include "sequence/copy_substr.h"
-#include "sequence/io/async_sequence_reader.h"
+#include "sequence/io/contig/contig_reader.h"
 #include "sequence/io/edge/edge_reader.h"
 #include "sequence/kmer.h"
-#include "utils/mutex.h"
 #include "utils/utils.h"
 
 namespace {
@@ -95,266 +92,12 @@ inline int ExtractCounting(uint32_t *item, int num_words, int64_t spacing) {
   return item[(num_words - 1) * spacing] & kMaxMul;
 }
 
-/**
- * @brief build lkt for faster binary search for mercy
- */
-void InitLookupTable(int64_t *lookup_table, SeqPackage &p) {
-  memset(lookup_table, 0xFF, sizeof(int64_t) * SeqToSdbg::kLookUpSize * 2);
-
-  if (p.seq_count() == 0) {
-    return;
-  }
-
-  Kmer<1, uint32_t> kmer;
-  kmer.InitFromPtr(p.GetSeqView(0).raw_address().first, 0, 16);
-
-  uint32_t cur_prefix = kmer.data()[0] >> SeqToSdbg::kLookUpShift;
-  lookup_table[cur_prefix * 2] = 0;
-
-  for (int64_t i = 1, num_edges = p.seq_count(); i < num_edges; ++i) {
-    auto ptr_and_offset = p.GetSeqView(i).raw_address();
-    kmer.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second, 16);
-
-    if ((kmer.data()[0] >> SeqToSdbg::kLookUpShift) > cur_prefix) {
-      lookup_table[cur_prefix * 2 + 1] = i - 1;
-      cur_prefix = kmer.data()[0] >> SeqToSdbg::kLookUpShift;
-      lookup_table[cur_prefix * 2] = i;
-    } else {
-      assert(cur_prefix == (kmer.data()[0] >> SeqToSdbg::kLookUpShift));
-    }
-  }
-
-  lookup_table[cur_prefix * 2 + 1] = p.seq_count() - 1;
-}
-
-/**
- * @brief search mercy kmer
- */
-int64_t BinarySearchKmer(GenericKmer &kmer, int64_t *lookup_table,
-                         SeqPackage &p, int kmer_size) {
-  // --- first look up ---
-  int64_t l = lookup_table[(kmer.data()[0] >> SeqToSdbg::kLookUpShift) * 2];
-
-  if (l == -1) {
-    return -1;
-  }
-
-  int64_t r = lookup_table[(kmer.data()[0] >> SeqToSdbg::kLookUpShift) * 2 + 1];
-  GenericKmer mid_kmer;
-
-  while (l <= r) {
-    int64_t mid = (l + r) / 2;
-    auto ptr_and_offset = p.GetSeqView(mid).raw_address();
-    mid_kmer.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second,
-                         kmer_size);
-    int cmp = kmer.cmp(mid_kmer, kmer_size);
-
-    if (cmp > 0) {
-      l = mid + 1;
-    } else if (cmp < 0) {
-      r = mid - 1;
-    } else {
-      return mid;
-    }
-  }
-
-  return -1;
-}
-
 }  // namespace
 
 // sorting core functions
 int64_t SeqToSdbg::Lv0EncodeDiffBase(int64_t read_id) {
   assert(read_id < (int64_t)seq_pkg_.seq_count());
   return EncodeEdgeOffset(read_id, 0, 0, seq_pkg_);
-}
-
-void SeqToSdbg::GenMercyEdges(const std::string &prefix, SeqPackage &solid_edges) {
-  std::vector<int64_t> edge_lookup(kLookUpSize * 2);
-  InitLookupTable(edge_lookup.data(), solid_edges);
-
-  BinaryReader binary_reader(prefix + ".cand");
-  AsyncSequenceReader reader(&binary_reader, false, 1 << 16, 1 << 23);
-  std::deque<GenericKmer> mercy_edges;
-  SpinLock mercy_lock;
-
-  int num_threads = std::max(1, opt_.n_threads - 1);
-  omp_set_num_threads(num_threads);
-
-  int64_t num_mercy_edges = 0;
-  int64_t num_mercy_reads = 0;
-
-  while (true) {
-    const auto &batch_reads = reader.Next();
-    if (batch_reads.seq_count() == 0) {
-      break;
-    }
-    xinfo("Read {} reads to search for mercy k-mers\n",
-          batch_reads.seq_count());
-
-    num_mercy_reads += batch_reads.seq_count();
-    mercy_edges.clear();
-
-#pragma omp parallel for reduction(+ : num_mercy_edges)
-    for (unsigned read_id = 0; read_id < batch_reads.seq_count(); ++read_id) {
-      auto seq_view = batch_reads.GetSeqView(read_id);
-      unsigned read_len = seq_view.length();
-
-      if (read_len < opt_.k + 2) {
-        continue;
-      }
-
-      std::vector<bool> has_in, has_out;
-      GenericKmer kmer, rev_kmer;
-
-      has_in.resize(read_len);
-      has_out.resize(read_len);
-      std::fill(has_in.begin(), has_in.end(), false);
-      std::fill(has_out.begin(), has_out.end(), false);
-
-      auto ptr_and_offset = seq_view.raw_address();
-      kmer.InitFromPtr(ptr_and_offset.first, ptr_and_offset.second, opt_.k);
-      rev_kmer = kmer;
-      rev_kmer.ReverseComplement(opt_.k);
-
-      // mark those positions with in/out
-      for (int i = 0; i + opt_.k <= read_len; ++i) {
-        if (!has_in[i]) {
-          // search rc
-          if (BinarySearchKmer(rev_kmer, edge_lookup.data(), solid_edges,
-                               opt_.k) != -1) {
-            has_in[i] = true;
-          } else {
-            // left append ACGT to kmer, if the (k+1)-mer exist, the kmer has in
-            rev_kmer.SetBase(opt_.k, 3);  // rev kmer is used to compare to
-                                          // kmer, if it's smaller, kmer
-            // would not exist in the table
-            kmer.ShiftPreappend(0, opt_.k + 1);
-
-            for (int c = 0; c < 4; ++c) {
-              kmer.SetBase(0, c);
-
-              if (kmer.cmp(rev_kmer, opt_.k + 1) > 0) {
-                break;
-              }
-
-              if (BinarySearchKmer(kmer, edge_lookup.data(), solid_edges,
-                                   opt_.k + 1) != -1) {
-                has_in[i] = true;
-                break;
-              }
-            }
-
-            rev_kmer.SetBase(opt_.k, 0);
-            kmer.ShiftAppend(0, opt_.k + 1);  // clean the k+1-th char
-          }
-        }
-
-        // check whether has out
-        int64_t edge_id =
-            BinarySearchKmer(kmer, edge_lookup.data(), solid_edges, opt_.k);
-
-        if (edge_id != -1) {
-          has_out[i] = true;
-
-          // BWT see whether the next has in too
-          if (i + opt_.k < read_len &&
-              solid_edges.GetSeqView(edge_id).base_at(opt_.k) ==
-                  seq_view.base_at(i + opt_.k)) {
-            has_in[i + 1] = true;
-          }
-        } else {
-          // search the rc
-          kmer.SetBase(opt_.k, 3);
-          int next_char =
-              i + opt_.k < read_len ? 3 - seq_view.base_at(i + opt_.k) : 0;
-          rev_kmer.ShiftPreappend(next_char, opt_.k + 1);
-
-          if (rev_kmer.cmp(kmer, opt_.k + 1) <= 0 &&
-              BinarySearchKmer(rev_kmer, edge_lookup.data(), solid_edges,
-                               opt_.k + 1) != -1) {
-            has_out[i] = true;
-            has_in[i + 1] = true;
-          } else {
-            for (int c = 0; c < 4; ++c) {
-              if (c == next_char) {
-                continue;
-              }
-
-              rev_kmer.SetBase(0, c);
-
-              if (rev_kmer.cmp(kmer, opt_.k + 1) > 0) {
-                break;
-              }
-
-              if (BinarySearchKmer(rev_kmer, edge_lookup.data(), solid_edges,
-                                   opt_.k + 1) != -1) {
-                has_out[i] = true;
-                break;
-              }
-            }
-          }
-
-          kmer.SetBase(opt_.k, 0);
-          rev_kmer.ShiftAppend(0, opt_.k + 1);
-        }
-
-        // shift kmer and rev_kmer
-        if (i + opt_.k < read_len) {
-          int next_char = seq_view.base_at(i + opt_.k);
-          kmer.ShiftAppend(next_char, opt_.k);
-          rev_kmer.ShiftPreappend(3 - next_char, opt_.k);
-        }
-      }
-
-      // adding mercy edges
-      int last_no_out = -1;
-
-      for (int i = 0; i + opt_.k <= read_len; ++i) {
-        switch (has_in[i] | (int(has_out[i]) << 1)) {
-          case 1: {  // has incoming only
-            last_no_out = i;
-            break;
-          }
-
-          case 2: {  // has outgoing only
-            if (last_no_out >= 0) {
-              for (int j = last_no_out; j < i; ++j) {
-                auto raw_address = seq_view.raw_address();
-                GenericKmer mercy_edge(raw_address.first,
-                                       raw_address.second + j, opt_.k + 1);
-                std::lock_guard<SpinLock> lk(mercy_lock);
-                mercy_edges.emplace_back(mercy_edge);
-              }
-
-              num_mercy_edges += i - last_no_out;
-            }
-
-            last_no_out = -1;
-            break;
-          }
-
-          case 3: {  // has in and out
-            last_no_out = -1;
-            break;
-          }
-
-          default: {
-            // do nothing
-            break;
-          }
-        }
-      }
-    }
-
-    for (const auto &mercy_edge : mercy_edges) {
-      seq_pkg_.AppendCompactSequence(mercy_edge.data(), opt_.k + 1);
-    }
-  }
-
-  multiplicity.insert(multiplicity.end(), num_mercy_edges, 1);
-  xinfo("Number of reads: {}, Number of mercy edges: {}\n", num_mercy_reads,
-        num_mercy_edges);
 }
 
 void SeqToSdbg::ReadWeightedContigs() {
@@ -404,16 +147,6 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
       EdgeReader edge_reader(opt_.input_prefix);
       int64_t num_edges = edge_reader.GetMetadata().num_edges;
       xinfo("Number edges: {}\n", num_edges);
-
-      if (opt_.need_mercy) {
-        auto mercy_factor = std::getenv("MEGAHIT_NUM_MERCY_FACTOR");
-        if (mercy_factor) {
-          char *_;
-          num_edges *= 1 + strtod(mercy_factor, &_);
-        } else {
-          num_edges += num_edges >> 2;  // it is rare that # mercy > 25%
-        }
-      }
 
       bases_to_reserve += num_edges * (edge_reader.GetMetadata().kmer_size + 1);
       num_multiplicities_to_reserve += num_edges;
@@ -470,34 +203,6 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
         multiplicity.size(), multiplicity.capacity());
   }
 
-  if (opt_.need_mercy || !opt_.mercy_edge_prefix.empty()) {
-    SimpleTimer timer;
-    timer.reset();
-    timer.start();
-    xinfo("Adding mercy edges...\n");
-
-    if (opt_.need_mercy) {
-      GenMercyEdges(opt_.input_prefix, seq_pkg_);
-    } else {
-      EdgeReader solid_reader(opt_.mercy_edge_prefix);
-      auto metadata = solid_reader.GetMetadata();
-      if (!metadata.is_sorted || metadata.kmer_size != opt_.k) {
-        throw std::runtime_error("Mercy lookup requires sorted counted edges at the graph k");
-      }
-      SeqPackage solid_edges;
-      solid_edges.ReserveBases(metadata.num_edges * (opt_.k + 1));
-      solid_reader.ReadAll(&solid_edges, false);
-      GenMercyEdges(opt_.mercy_edge_prefix, solid_edges);
-    }
-    timer.stop();
-    xinfo("Done. Time elapsed: {.4}\n", timer.elapsed());
-    xinfo(
-        "After adding mercy, sizeof seq_package: {}/{}/{}, multiplicity "
-        "vector: {}/{}\n",
-        seq_pkg_.size_in_byte(), seq_pkg_.seq_count(), seq_pkg_.base_count(),
-        multiplicity.size(), multiplicity.capacity());
-  }
-
   if (!opt_.contig.empty()) {
     bool contig_reverse = true;
     if (opt_.contig_weights.empty()) {
@@ -519,7 +224,7 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
       ContigReader bubble_reader(opt_.bubble_seq);
       bubble_reader.SetMinLen(opt_.k + 1);
       auto n_read = bubble_reader.ReadAllWithMultiplicity(&seq_pkg_, &multiplicity,
-                                                     contig_reverse);
+                                                          contig_reverse);
       xinfo("Read {} contigs from {}.\n", n_read, opt_.bubble_seq.c_str());
       xinfo(
           "After reading contigs, sizeof seq_package: {}/{}/{}, multiplicity "
@@ -575,7 +280,8 @@ SeqToSdbg::MemoryStat SeqToSdbg::Initialize() {
   return {
       static_cast<int64_t>(seq_pkg_.seq_count()),
       static_cast<int64_t>(seq_pkg_.size_in_byte() +
-                           (multiplicity.capacity() + contig_edge_multiplicity_.capacity()) * sizeof(mul_t)),
+                           (multiplicity.capacity() +
+                            contig_edge_multiplicity_.capacity()) * sizeof(mul_t)),
       words_per_substr_,
       0,
   };

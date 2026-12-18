@@ -6,6 +6,7 @@
 #define MEGAHIT_EDGE_READER_H
 
 #include "edge_io_meta.h"
+#include "utils/buffered_reader.h"
 #include "sequence/io/base_reader.h"
 
 class EdgeReader : public BaseSequenceReader {

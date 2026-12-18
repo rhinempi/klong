@@ -5,17 +5,16 @@ Revision: 304e456baea2696e85b866752dd10984668f603d (FLASH v1.2.11)
 License: GPL-3.0-or-later; see COPYING.
 
 The upstream C sources are unmodified. CMake renames the FLASH entry point
-to `main_flash` and links it into `megahit_core`. Run
-`megahit_core flash --help` for the original FLASH command-line interface.
+to `main_flash` and links it into Klong. Run
+`klong flash --help` for the original FLASH command-line interface.
 No separate FLASH executable or network access is required at runtime.
 
 The native workflow runs FLASH before binary-library construction, enabled by
 default for paired FASTQ (`--merge-pairs` is accepted explicitly). Successfully
 merged sequences and both unmerged mate outputs enter `reads.lib.bin` as
 single-end libraries. Original mates of merged pairs are not added again.
-Use `--no-merge-pairs` for the previous original-mate workflow. The binary format
-is unchanged. The historical Python driver remains a regression reference;
-production workflow behavior is documented in [native details](../../docs/native-executable.md).
+Use `--no-merge-pairs` to retain the original mate pairs. See
+[native workflow details](../../docs/native-executable.md).
 Separate and interleaved paired FASTQ
 inputs are supported, including gzip and bzip2 compression. Paired FASTA
 inputs are not supported in this mode because FLASH requires qualities.
@@ -67,5 +66,5 @@ Build and test:
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j 4
 cmake --build build --target flash_test
-build/megahit --merge-pairs -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o merged_out
+build/klong --merge-pairs -1 reads_1.fastq.gz -2 reads_2.fastq.gz -o merged_out
 ```

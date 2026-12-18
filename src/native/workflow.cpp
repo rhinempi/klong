@@ -82,7 +82,7 @@ struct Options {
       num_cpu_threads = 0, cleaning_rounds = 5, mem_flag = 1,
       flash_min_overlap = 10, flash_max_overlap = 65, flash_phred_offset = 33, flash_min_workers = 2;
   bool test_mode = false, continue_mode = false, force_overwrite = false,
-       auto_k = true, set_list_by_min_max_step = false, no_mercy = true,
+       auto_k = true, set_list_by_min_max_step = false,
        no_local = false, keep_tmp_files = false, kmin_1pass = false,
        debug_assembly = false, merge_pairs = true, verbose = false, hw_accel = true;
   std::vector<int> k_list{21, 29, 39, 59, 79, 99, 119, 141};
@@ -90,11 +90,12 @@ struct Options {
   bool legacy_k_list = false;
   bool reduction_k_list_set = false, flanking_k_list_set = false;
   bool flanking_consensus_only = true;
-  bool lighter = true;
+  bool samtools_consensus = false;
+  bool lighter = false;
   int lighter_k = 17;
   uint64_t lighter_genome_bases = 5000000;
-  double lighter_alpha = 0.007;
-  bool lighter_auto_genome = true;
+  double lighter_alpha = 0;
+  bool lighter_auto_genome = false;
   bool no_debug_first_flanking_consensus = false;
   bool flanking_end_anchors = false;
   bool flanking_stitched_anchors = false;
@@ -104,13 +105,13 @@ struct Options {
   int anchor_max_mismatches = -1;
   int anchor_min_identity = 0;
   Args pe1, pe2, pe12, se;
-  NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Options, out_dir, temp_dir, out_prefix, presets, merge_index,
+  NLOHMANN_DEFINE_TYPE_INTRUSIVE_WITH_DEFAULT(Options, out_dir, temp_dir, out_prefix, presets, count_backend, merge_index,
       merge_dedup, merge_sort_memory,
       memory, merge_similar, prune_depth, disconnect_ratio, low_local_ratio,
       flash_max_mismatch_density, min_contig_len, k_min, k_max, k_step, min_count,
       max_tip_len, bubble_level, merge_len, prune_level, num_cpu_threads, cleaning_rounds,
       mem_flag, flash_min_overlap, flash_max_overlap, flash_phred_offset, flash_min_workers, test_mode,
-      auto_k, set_list_by_min_max_step, no_mercy, no_local, keep_tmp_files, kmin_1pass,
+      auto_k, set_list_by_min_max_step, no_local, keep_tmp_files, kmin_1pass,
       debug_assembly, merge_pairs, lighter, lighter_k, lighter_genome_bases, verbose, hw_accel, k_list,
       reduction_k_list, extension_k_list,
       flanking_k_list, legacy_k_list, reduction_k_list_set, flanking_k_list_set,
@@ -120,13 +121,27 @@ struct Options {
 };
 Json saved_options(const Options &options) {
   Json saved = options;
-  saved["count_backend"] = options.count_backend;
+  saved["samtools_consensus"] = options.samtools_consensus;
   saved["lighter_alpha"] = options.lighter_alpha;
   saved["lighter_auto_genome"] = options.lighter_auto_genome;
   return saved;
 }
-const char *help = R"(MEGAHIT native C++ workflow (no Python runtime required)
-Usage: megahit [options] {-1 mates1 -2 mates2 | --12 interleaved | -r reads}
+struct AssemblyPreset {
+  const char *description;
+  std::vector<int> reduction, extension, flanking;
+};
+
+const AssemblyPreset assembly_presets[] = {
+    {"Normal datasets", {51}, {21, 31, 41}, {61, 81, 101, 121, 141}},
+    {"Large or complex datasets (default)", {61}, {21, 31, 41}, {81, 101, 121, 141}},
+    {"Reads shorter than 100 nt", {51}, {21, 31, 41}, {61, 75, 95}},
+};
+const auto &default_assembly_preset = assembly_presets[1];
+
+std::string workflow_help() {
+  std::ostringstream out;
+  out << R"(Klong native C++ workflow (no Python runtime required)
+Usage: klong [options] {-1 mates1 -2 mates2 | --12 interleaved | -r reads}
 
 Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   -1 FILES  -2 FILES            Paired-end libraries
@@ -134,9 +149,9 @@ Inputs (repeatable, comma-separated; FASTA/FASTQ, plain/gzip/bzip2):
   -r, --read FILES             Single-end libraries
 
 Lighter:
-  --lighter / --no-lighter     Correct FASTQ before FLASH or library creation [on]
-  -k KMER GENOME_SIZE|auto ALPHA  Set Lighter sampling rate [17 auto 0.007]
-  -K KMER GENOME_SIZE          Let Lighter infer the sampling rate from genome size
+  --lighter / --no-lighter     Correct FASTQ before FLASH or library creation [off in all presets]
+  -K KMER GENOME_SIZE          Infer the sampling rate [default when enabled: 17 5000000]
+  -k KMER GENOME_SIZE|auto ALPHA  Set a fixed Lighter sampling rate
 
 FLASH:
   --merge-pairs                Merge paired FASTQ before binary-library creation [on]
@@ -152,12 +167,14 @@ Minimap2 consensus:
   --no-local                   Disable Minimap2 consensus and read-based local assembly
 
 Assembly:
-  --reduction-k-list LIST      [61]
+  --reduction-k-list LIST      Override the reduction k-mer list
   --reduction-end-anchors      Opt into anchors in descending reduction [off by default]
-  --extension-k-list LIST      Separate cut-out rounds [21,31,41 with the default schedule]
-  --flanking-k-list LIST       [81,101,121,141]; above k100 use local assembly and iterative edges
+  --extension-k-list LIST      Set the k-mer list for separate cut-out rounds
+  --flanking-k-list LIST       Override the flanking k-mer list
   --flanking-consensus-only    Skip iterative edges in extension and flanking through k100 [default]
   --flanking-read-edges        Also include iterative edges in extension and flanking through k100
+  --samtools-consensus        Compress outward mappings to BAM and sort for streaming consensus (samtools on PATH)
+  --no-samtools-consensus     Use the SAM consensus workflow [default]
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
   --flanking-stitched-anchors  Opt into the older stitched-anchor workflow
   --anchor-graph-report        Report exact paths in the cleaned SdBG without changing restoration
@@ -173,22 +190,27 @@ Assembly:
   --merge-dedup bloom|sort    Accepted for legacy option compatibility
   --merge-sort-memory X       Reduced-edge sort record buffers in MiB [128]
   --min-contig-len N           Final minimum contig length [200]
-  --mercy                      Add mercy k-mers at the first flanking k [off]
-  --no-mercy                   Disable mercy k-mers
   --kmin-1pass --no-hw-accel
   --bubble-level N             Bubble cleaning intensity [2]
   --merge-level LENGTH,SIM     Complex bubble merging [20,0.95]
   --prune-level N --prune-depth X  [2,2]
   --disconnect-ratio X --low-local-ratio X  [0.1,0.2]
   --max-tip-len N --cleaning-rounds N --debug-assembly
-  --presets 1|2|3              K-mer schedule: 1 normal, 2 large/complex, 3 reads <100 nt
-  --presets meta-sensitive|meta-large  Legacy named presets (--preset is an alias)
-
+  --presets 1|2|3              Select a k-mer schedule
+)";
+  for (size_t i = 0; i < sizeof(assembly_presets) / sizeof(assembly_presets[0]); ++i) {
+    const auto &preset = assembly_presets[i];
+    out << "      " << i + 1 << "  " << preset.description
+        << "\n         Reduction " << Json(preset.reduction).dump()
+        << "   Extension " << Json(preset.extension).dump()
+        << "   Flanking " << Json(preset.flanking).dump() << '\n';
+  }
+  out << R"(
 Resources and output:
   -t, --num-cpu-threads N      [available logical CPUs]
   -m, --memory X               Bytes, or physical-memory fraction [0.9]
-  --mem-flag N                 Graph builder memory mode [1]
-  -o, --out-dir DIR            [./megahit_out]
+  --mem-flag N                 Counting and graph builder memory mode [1]
+  -o, --out-dir DIR            [./klong_out]
   --out-prefix NAME --tmp-dir DIR --keep-tmp-files
   --continue                   Resume checkpoints; explicit options override saved values
   --force --verbose --test --no-human-readable-output
@@ -197,16 +219,19 @@ Resources and output:
 Reduction/merge follows its own list, then consensus flanking restarts at the
 first flanking k and follows its own list. Phase-specific options override the
 shared list for that phase. Reduction steps must be <=28, flanking steps <=40.
+Flanking rounds above k100 use local assembly and iterative edges.
 The final executable contains the assembly core, Lighter, FLASH, Minimap2,
 and optional pigz; gzip fallback uses zlib.
 Native checkpoints are separate from legacy Python checkpoints. Use a fresh
 output directory when switching from the legacy driver.
 )";
+  return out.str();
+}
 
 Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = true) {
-  if (argc == 1) throw Error(help);
+  if (argc == 1) throw Error(workflow_help());
   Args pe1, pe2, pe12, se;
-  bool preset_requested = false, shared_list_requested = false, min_count_requested = false;
+  bool preset_requested = false, shared_list_requested = false;
   bool reduction_list_requested = false, extension_list_requested = false, flanking_list_requested = false;
   for (int i = 1; i < argc; ++i) {
     std::string key = argv[i], attached;
@@ -220,8 +245,8 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
       return std::string(argv[i]);
     };
     auto inputs = [&](Args &dest) { for (const auto &path : split(value())) dest.push_back(absolute(path)); };
-    if (key == "-h" || key == "--help") { std::cout << help; std::exit(0); }
-    else if (key == "-v" || key == "--version") { std::cout << "MEGAHIT " PACKAGE_VERSION " (native)\n"; std::exit(0); }
+    if (key == "-h" || key == "--help") { std::cout << workflow_help(); std::exit(0); }
+    else if (key == "-v" || key == "--version") { std::cout << "Klong " PACKAGE_VERSION " (native)\n"; std::exit(0); }
     else if (key == "-1") inputs(pe1);
     else if (key == "-2") inputs(pe2);
     else if (key == "--12") inputs(pe12);
@@ -229,7 +254,12 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "-o" || key == "--out-dir") opt.out_dir = absolute(value());
     else if (key == "--tmp-dir") opt.temp_dir = absolute(value());
     else if (key == "--out-prefix") opt.out_prefix = value();
-    else if (key == "--presets" || key == "--preset") { opt.presets = value(); preset_requested = true; }
+    else if (key == "--presets") {
+      opt.presets = value();
+      if (opt.presets != "1" && opt.presets != "2" && opt.presets != "3")
+        throw Error("--presets must be 1, 2, or 3 (received " + opt.presets + ")");
+      preset_requested = true;
+    }
     else if (key == "--merge-index") {
       opt.merge_index = value();
       if (opt.merge_index != "fm" && opt.merge_index != "hash") throw Error("--merge-index must be fm or hash");
@@ -247,7 +277,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "-m" || key == "--memory") opt.memory = real(value());
     else if (key == "--min-contig-len") opt.min_contig_len = integer(value());
     else if (key == "--count-backend") opt.count_backend = value();
-    else if (key == "--min-count") { opt.min_count = integer(value()); min_count_requested = true; }
+    else if (key == "--min-count") opt.min_count = integer(value());
     else if (key == "--mem-flag") opt.mem_flag = integer(value());
     else if (key == "--flash-min-workers") opt.flash_min_workers = integer(value());
     else if (key == "--flash-min-overlap") opt.flash_min_overlap = integer(value());
@@ -302,10 +332,10 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
       if (key == "-k" && (opt.lighter_alpha <= 0 || opt.lighter_alpha > 1))
         throw Error("-k alpha must be greater than 0 and at most 1");
     }
-    else if (key == "--mercy") opt.no_mercy = false;
-    else if (key == "--no-mercy") opt.no_mercy = true;
     else if (key == "--no-local") opt.no_local = true;
     else if (key == "--flanking-consensus-only") opt.flanking_consensus_only = true;
+    else if (key == "--samtools-consensus") opt.samtools_consensus = true;
+    else if (key == "--no-samtools-consensus") opt.samtools_consensus = false;
     else if (key == "--flanking-read-edges") opt.flanking_consensus_only = false;
     else if (key == "--no-debug-first-flanking-consensus") opt.no_debug_first_flanking_consensus = true;
     else if (key == "--flanking-end-anchors") opt.flanking_end_anchors = true;
@@ -352,29 +382,15 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     if (!reduction_list_requested) opt.reduction_k_list.clear();
     if (!flanking_list_requested) opt.flanking_k_list.clear();
   }
-  if (preset_requested && (opt.presets == "1" || opt.presets == "2" || opt.presets == "3")) {
+  if (preset_requested) {
     if (shared_list_requested)
       throw Error("Numbered presets cannot be combined with --k-list or --k-min/--k-max/--k-step; use phase-specific overrides");
     opt.legacy_k_list = opt.set_list_by_min_max_step = opt.auto_k = false;
     opt.reduction_k_list_set = opt.flanking_k_list_set = true;
-    if (!reduction_list_requested) opt.reduction_k_list = {opt.presets == "2" ? 61 : 51};
-    if (!extension_list_requested) opt.extension_k_list = {21, 31, 41};
-    if (!flanking_list_requested) {
-      if (opt.presets == "1") opt.flanking_k_list = {61, 81, 101, 121, 141};
-      else if (opt.presets == "2") opt.flanking_k_list = {81, 101, 121, 141};
-      else opt.flanking_k_list = {61, 75, 95};
-    }
-  } else if (preset_requested) {
-    if (opt.presets != "meta-sensitive" && opt.presets != "meta-large")
-      throw Error("Unknown preset: " + opt.presets);
-    if (!min_count_requested) opt.min_count = 1;
-    if (!shared_list_requested) {
-      opt.legacy_k_list = true;
-      opt.auto_k = !opt.reduction_k_list_set && opt.extension_k_list.empty() && !opt.flanking_k_list_set;
-      opt.set_list_by_min_max_step = opt.presets == "meta-large";
-      if (opt.set_list_by_min_max_step) { opt.k_min = 27; opt.k_max = 127; opt.k_step = 10; }
-      else opt.k_list = {21,29,39,49,59,69,79,89,99,109,119,129,141};
-    }
+    const auto &preset = assembly_presets[opt.presets.front() - '1'];
+    if (!reduction_list_requested) opt.reduction_k_list = preset.reduction;
+    if (!extension_list_requested) opt.extension_k_list = preset.extension;
+    if (!flanking_list_requested) opt.flanking_k_list = preset.flanking;
   }
   return opt;
 }
@@ -466,12 +482,18 @@ class Driver {
     if (console || opt.verbose) std::cerr << line << '\n';
   }
   void core(const Args &arguments, const std::string &message, bool verbose = false,
-             const std::string &stdout_path = "") {
+             const std::string &stdout_path = "", const Args &stdin_command = {}) {
     log(message);
     Args command{"--core"}; command.insert(command.end(), arguments.begin(), arguments.end());
+    if (!stdin_command.empty()) log("input command " + Json(stdin_command).dump(), false);
     log("command " + executable + " " + Json(command).dump(), false);
     logfile.flush();
-    run(executable, command, [&](const std::string &line) { log(line, verbose); }, stdout_path);
+    run(executable, command, [&](const std::string &line) { log(line, verbose); }, stdout_path, stdin_command);
+  }
+  void samtools(const Args &arguments, const std::string &message) {
+    log(message);
+    log("command samtools " + Json(arguments).dump(), false);
+    run("samtools", arguments, [&](const std::string &line) { log(line); });
   }
   void checkpoint(const std::string &name, const Args &outputs, const std::function<void()> &action,
                   const std::function<bool()> &recover = {}) {
@@ -512,8 +534,6 @@ class Driver {
     Args args{"--host_mem", number(host_mem), "--mem_flag", number(opt.mem_flag),
               "--output_prefix", output, "--num_cpu_threads", number(opt.num_cpu_threads),
               "-k", number(k), "--kmer_from", number(from)};
-    if (assembly_phase == Phase::Flanking && !opt.no_mercy && k == opt.flanking_k_list.front())
-      args.insert(args.end(), {"--mercy_edge_prefix", output + ".mercy"});
     return args;
   }
   void stop_producers() {
@@ -552,13 +572,13 @@ class Driver {
     if (opt.reduction_k_list.empty()) {
       if (opt.legacy_k_list) {
         for (int k : opt.k_list) if (k <= 60) opt.reduction_k_list.push_back(k);
-      } else opt.reduction_k_list = {61};
+      } else opt.reduction_k_list = default_assembly_preset.reduction;
     }
     if (opt.flanking_k_list.empty())
-      opt.flanking_k_list = opt.legacy_k_list ? opt.k_list : std::vector<int>{81,101,121,141};
+      opt.flanking_k_list = opt.legacy_k_list ? opt.k_list : default_assembly_preset.flanking;
     if (!opt.continue_mode && !opt.legacy_k_list && !opt.reduction_k_list_set && !opt.flanking_k_list_set &&
         opt.extension_k_list.empty() && !opt.flanking_end_anchors && !opt.flanking_stitched_anchors)
-      opt.extension_k_list = {21,31,41};
+      opt.extension_k_list = default_assembly_preset.extension;
     auto check_list = [&](const std::vector<int> &list, const std::string &name, int max_step) {
       for (size_t i = 0; i < list.size(); ++i) {
         int k = list[i];
@@ -588,10 +608,7 @@ class Driver {
     if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
     if (opt.count_backend != "ggcat" && opt.count_backend != "legacy")
       throw Error("--count-backend must be ggcat or legacy");
-    if (opt.min_count == 1) {
-      opt.no_mercy = true;
-      if (opt.count_backend == "legacy") opt.kmin_1pass = true;
-    }
+    if (opt.min_count == 1 && opt.count_backend == "legacy") opt.kmin_1pass = true;
     if (opt.memory <= 0 || !std::isfinite(opt.memory)) throw Error("Memory must be positive");
     if (opt.memory < 1) {
       long pages = sysconf(_SC_PHYS_PAGES), page_size = sysconf(_SC_PAGESIZE);
@@ -625,7 +642,7 @@ class Driver {
       }
     return result;
   }
-  enum class Rebuild { None, Final, Flanking, Extension, Assembly, Counts, Merge, Reads };
+  enum class Rebuild { None, Final, Flanking, Extension, Assembly, FirstGraph, Counts, Merge, Reads };
   static int standalone_minimum(const Options &options) {
     const int k = options.flanking_k_list.back();
     if (options.max_tip_len >= 0) return std::max(options.max_tip_len + k - 1, options.min_contig_len);
@@ -650,7 +667,7 @@ class Driver {
     if (changed({"min_count", "count_backend", "kmin_1pass", "reduction_k_list"}) ||
         (opt.legacy_k_list && (opt.auto_k || previous.auto_k) && changed({"k_list", "auto_k", "legacy_k_list"})) ||
         (!reduction && changed({"extension_k_list"})) ||
-        (!reduction && !extension && (flanking_schedule || changed({"no_mercy"}))))
+        (!reduction && !extension && flanking_schedule))
       return Rebuild::Counts;
     const bool anchor_options = changed({"anchor_graph_report", "anchor_graph_thread",
                                          "anchor_min_identity", "anchor_max_mismatches"});
@@ -660,10 +677,12 @@ class Driver {
         (reduction && opt.reduction_end_anchors &&
          (anchor_options || reduction_anchor_length(previous) != reduction_anchor_length(opt))))
       return Rebuild::Assembly;
-    if (changed({"extension_k_list"}) || (extension && changed({"flanking_consensus_only", "no_local"})))
+    if (changed({"extension_k_list"}) ||
+        (extension && changed({"flanking_consensus_only", "no_local", "samtools_consensus"})))
       return Rebuild::Extension;
     if (flanking_schedule || anchor_options ||
-        changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local", "no_mercy"}) ||
+        changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local",
+                 "samtools_consensus"}) ||
         ((extension || reduction) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
       return extension || reduction ? Rebuild::Flanking : Rebuild::Assembly;
     return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
@@ -679,10 +698,11 @@ class Driver {
       if (from != Rebuild::Reads && key == lighter_checkpoint()) keep = true;
       else if (from != Rebuild::Reads && from != Rebuild::Merge &&
                (key == "read-library" || key == "flash-assembly-inputs-v2")) keep = true;
+      else if (from == Rebuild::FirstGraph) keep = !flanking && starts(stage, "count-k");
       else if (from == Rebuild::Assembly)
         keep = !flanking && (starts(stage, "count-k") || starts(stage, "reduce-counted-") ||
                starts(stage, "reverse-reduction-start-graph-") || stage == "sequence-graph-k" + first_k ||
-               stage == "sequence-graph-no-mercy-k" + first_k || stage == "first-one-pass");
+               stage == "first-one-pass");
       else if (from == Rebuild::Extension) keep = !flanking && !extension && !starts(stage, "final-contigs-");
       else if (from == Rebuild::Flanking) keep = !flanking && !starts(stage, "final-contigs-");
       else if (from == Rebuild::Final) keep = !starts(stage, "final-contigs-");
@@ -692,7 +712,7 @@ class Driver {
     atomic_json(checkpoints(), completed);
   }
   void setup(int argc, char **argv) {
-    if (opt.out_dir.empty()) opt.out_dir = absolute("megahit_out");
+    if (opt.out_dir.empty()) opt.out_dir = absolute("klong_out");
     if (opt.out_dir == "/") throw Error("The filesystem root cannot be an output directory");
     Options previous;
     Json saved_run;
@@ -702,6 +722,7 @@ class Driver {
         throw Error("Legacy Python checkpoints cannot be resumed by the native driver; use a fresh output directory");
       previous = saved_run.get<Options>();
       previous.count_backend = saved_run.value("count_backend", std::string("legacy"));
+      previous.samtools_consensus = saved_run.value("samtools_consensus", false);
       const auto coverage = saved_run.value("lighter_coverage", 0.0);
       previous.lighter_alpha = saved_run.value("lighter_alpha", coverage ? 7.0 / coverage : 0.0);
       previous.lighter_auto_genome = previous.lighter_alpha && saved_run.value("lighter_auto_genome", false);
@@ -722,7 +743,9 @@ class Driver {
       // Native runs predating this option used Bloom deduplication.
       if (!saved_run.contains("merge_dedup")) previous.merge_dedup = "bloom";
       opt = parse(argc, argv, previous, false);
-      if (opt.temp_dir == parent(previous.temp_dir) && base(previous.temp_dir).find("megahit_tmp_") == 0)
+      const auto scratch_name = base(previous.temp_dir);
+      if (opt.temp_dir == parent(previous.temp_dir) &&
+          (scratch_name.find("klong_tmp_") == 0 || scratch_name.find("megahit_tmp_") == 0))
         opt.temp_dir = previous.temp_dir;
       if (opt.pe1 != previous.pe1 || opt.pe2 != previous.pe2 || opt.pe12 != previous.pe12 ||
           opt.se != previous.se || opt.test_mode != previous.test_mode || opt.temp_dir != previous.temp_dir)
@@ -732,13 +755,16 @@ class Driver {
       if (exists(opt.out_dir) && !opt.force_overwrite) throw Error("Output directory already exists: " + opt.out_dir);
       mkdirs(opt.out_dir);
       if (opt.temp_dir.empty()) opt.temp_dir = opt.out_dir + "/tmp";
-      else { mkdirs(opt.temp_dir); opt.temp_dir = temporary_directory(opt.temp_dir + "/megahit_tmp_"); }
+      else { mkdirs(opt.temp_dir); opt.temp_dir = temporary_directory(opt.temp_dir + "/klong_tmp_"); }
     }
     validate();
-    if (opt.test_mode) {
-      opt.merge_pairs = false;  // The bundled test libraries are FASTA.
-      Args candidates{parent(executable) + "/../test_data", parent(executable) + "/../share/megahit/test_data",
-                      MEGAHIT_TEST_DATA_DIR};
+    if (opt.samtools_consensus)
+      run("samtools", {"--version"}, [](const std::string &line) { std::cerr << line << '\n'; }, "/dev/null");
+    if (opt.test_mode) opt.merge_pairs = false;  // The bundled test libraries are FASTA.
+    // On resume, keep the test inputs recorded by the original executable.
+    if (opt.test_mode && !opt.continue_mode) {
+      Args candidates{parent(executable) + "/../test_data", parent(executable) + "/../share/klong/test_data",
+                      KLONG_TEST_DATA_DIR};
       std::string data;
       for (const auto &candidate : candidates) if (exists(candidate + "/r1.il.fa.gz")) { data = absolute(candidate); break; }
       if (data.empty()) throw Error("Test data not found next to the executable or installation");
@@ -759,7 +785,27 @@ class Driver {
       for (auto it = saved.begin(); it != saved.end(); ++it)
         if (before.at(it.key()) != it.value()) changes.push_back(it.key());
     }
-    const auto rebuild = opt.continue_mode ? resume_rebuild(previous, changes) : Rebuild::None;
+    auto rebuild = opt.continue_mode ? resume_rebuild(previous, changes) : Rebuild::None;
+    const bool removing_legacy_mercy = opt.continue_mode && !saved_run.value("no_mercy", true);
+    if (removing_legacy_mercy) {
+      // Shared schedules could add mercy edges to the initial graph in either build mode.
+      const bool shared_schedule = previous.reduction_k_list.empty() && previous.extension_k_list.empty();
+      // Older versions could also add them when the reduction and flanking seeds shared a k.
+      const bool matching_seed = previous.reduction_k_list.size() == 1 &&
+          (previous.flanking_k_list.empty() || previous.reduction_k_list.front() == previous.flanking_k_list.front());
+      bool rebuild_first_graph = shared_schedule;
+      if (matching_seed) {
+        const auto k = number(previous.reduction_k_list.front());
+        const auto clean_key = "sequence-graph-no-mercy-k" + k;
+        if (completed.value(clean_key, false)) {
+          completed["sequence-graph-k" + k] = true;
+          completed.erase(clean_key);
+        } else {
+          rebuild_first_graph = true;
+        }
+      }
+      rebuild = std::max(rebuild, rebuild_first_graph ? Rebuild::FirstGraph : Rebuild::Flanking);
+    }
     if (!opt.continue_mode) remove_file(checkpoints());
     mkdirs(opt.temp_dir); mkdirs(contig_dir()); mkdirs(opt.out_dir + "/tmp");
     logfile.open(opt.out_dir + "/" + (opt.out_prefix.empty() ? "log" : opt.out_prefix + ".log"), std::ios::app);
@@ -769,10 +815,11 @@ class Driver {
     if (rebuild != Rebuild::None) invalidate_checkpoints(rebuild);
     saved["workflow_driver"] = "native-cpp-v1"; saved["input_signatures"] = fingerprint;
     atomic_json(opt.out_dir + "/options.json", saved);
-    log("MEGAHIT " PACKAGE_VERSION " native C++ workflow; no Python runtime");
+    log("Klong " PACKAGE_VERSION " native C++ workflow; no Python runtime");
     log("Threads: " + number(opt.num_cpu_threads) + "; memory bytes: " + number(host_mem));
     if (!changes.empty()) log("Updated continuation settings: " + Json(changes).dump());
     if (rebuild != Rebuild::None) log("Invalidated native checkpoints affected by the new settings");
+    if (removing_legacy_mercy) log("Rebuilding graphs affected by legacy mercy k-mers");
     if (!opt.hw_accel) log("Generic CPU path requested; native kernels use their existing runtime dispatch");
   }
   std::string input_path(const std::string &path, const std::string &type, size_t index) const {
@@ -877,7 +924,7 @@ class Driver {
   void library() {
     const auto &pe1 = reads.pe1, &pe2 = reads.pe2, &pe12 = reads.pe12, &se = reads.se;
     checkpoint("read-library", {lib() + ".bin", lib() + ".lib_info"}, [&]() {
-      input_workspace = temporary_directory("/tmp/megahit-input-");
+      input_workspace = temporary_directory("/tmp/klong-input-");
       std::ostringstream descriptor;
       auto add = [&](const std::string &path, const std::string &type, size_t index) {
         std::string converted = input_path(path, type, index);
@@ -946,11 +993,17 @@ class Driver {
       }
     }
   }
+  const std::string &runtime_path() {
+    if (runtime_directory.empty()) {
+      const char *temporary = std::getenv("TMPDIR");
+      runtime_directory = temporary_directory(std::string(temporary ? temporary : "/tmp") + "/klong-native-");
+    }
+    return runtime_directory;
+  }
   std::string compressor() {
     if (!pigz.empty() || !bundled_pigz_size) return pigz;
     try {
-      const char *temporary = std::getenv("TMPDIR");
-      runtime_directory = temporary_directory(std::string(temporary ? temporary : "/tmp") + "/megahit-native-");
+      runtime_path();
       pigz = runtime_directory + "/pigz";
       std::ofstream output(pigz, std::ios::binary);
       output.write(reinterpret_cast<const char *>(bundled_pigz), bundled_pigz_size); output.close();
@@ -1138,7 +1191,7 @@ class Driver {
       log("Count and compact read edges with GGCAT for k = " + number(k));
       log("command " + helper + " " + Json(args).dump(), false);
       run(helper, args, [&](const std::string &line) { log(line, opt.verbose); },
-          work + "/stdout.log", true);
+          work + "/stdout.log", {}, true);
       for (const char *suffix : {"", ".info", ".weights"})
         if (!exists(fasta + suffix)) throw Error("GGCAT did not write " + fasta + suffix);
       if (pack_edges) {
@@ -1167,9 +1220,7 @@ class Driver {
     std::string output = first ? graph(k) : read_count(k);
     const auto stage = "count-k" + number(k);
     const auto message = "Extract read-counted (k+1)-mers for k = " + number(k);
-    // Shared first-graph mercy needs candidate reads from the original counter.
-    const bool shared_mercy = !opt.no_mercy && opt.reduction_k_list.empty() && opt.extension_k_list.empty();
-    if (opt.count_backend == "legacy" || shared_mercy) {
+    if (opt.count_backend == "legacy") {
       checkpoint(stage, {output + ".edges.info"}, [&]() {
         remove_file(output + ".count-source");
         for (const auto &path : weighted_read_files(output)) remove_file(path);
@@ -1211,12 +1262,6 @@ class Driver {
   void start_flanking() {
     assembly_phase = Phase::Flanking;
     mkdirs(contig_dir());
-    if (opt.no_mercy) return;
-    const int k = opt.flanking_k_list.front();
-    const auto prefix = graph(k) + ".mercy";
-    checkpoint("mercy-read-count-k" + number(k), {prefix + ".edges.info", prefix + ".cand"}, [&]() {
-      count_edges(k, prefix, "Prepare mercy candidates for flanking k = " + number(k));
-    });
   }
   void graph_edges(int k, const std::string &input, const std::string &output,
                    const std::string &name, int from = 0) {
@@ -1313,10 +1358,7 @@ class Driver {
   }
   void graph_sequences(int k, int from) {
     std::string output = graph(k);
-    // Older runs could accidentally enable mercy in a matching reduction graph.
-    const bool old_reduction_mercy = assembly_phase == Phase::Reduction &&
-        !opt.reduction_k_list.empty() && !opt.no_mercy && k == opt.flanking_k_list.front();
-    const auto key = std::string(old_reduction_mercy ? "sequence-graph-no-mercy-k" : "sequence-graph-k") + number(k);
+    const auto key = "sequence-graph-k" + number(k);
     checkpoint(from ? graph_checkpoint(key, Phase::Flanking, k) : key, {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"}; auto common = graph_options(k, output, from);
       args.insert(args.end(), common.begin(), common.end());
@@ -1346,8 +1388,6 @@ class Driver {
         }
       }
       if (from && !bases) throw EarlyTerminate{from};
-      if (!from && !opt.no_mercy && opt.reduction_k_list.empty() && opt.extension_k_list.empty())
-        args.push_back("--need_mercy");
       core(args, "Build graph for k = " + number(k));
     });
   }
@@ -1451,36 +1491,86 @@ class Driver {
                          {"reference_order", "sequence-end-header-v1"}};
       configuration["queries"] = Json::array();
       for (const auto &query : queries) configuration["queries"].push_back(signature(query));
-      const std::string alignment = mapping + "/reads.sam";
-      const Args alignments{alignment};
+      const auto raw = mapping + (opt.samtools_consensus ? "/reads.bam" : "/reads.sam");
+      const auto mapping_manifest = mapping + (opt.samtools_consensus ? "/mapping-bam.json" : "/mapping.json");
+      const Args alignments{raw};
+      const auto compression_threads = number(std::min(7, opt.num_cpu_threads - 1));
+      if (opt.samtools_consensus) configuration["format"] = "filtered-bam-compact-header-v1";
       bool cached = false;
-      if (opt.continue_mode && exists(mapping + "/mapping.json")) {
-        Json previous = read_json(mapping + "/mapping.json");
+      if (opt.continue_mode && exists(mapping_manifest)) {
+        Json previous = read_json(mapping_manifest);
         cached = previous.value("configuration", Json()) == configuration && previous.value("outputs", Json()) == Json(alignments);
-        if (!exists(alignment) || !size(alignment)) cached = false;
+        if (!exists(raw) || !size(raw)) cached = false;
+        if (cached && opt.samtools_consensus && previous.value("bam", Json()) != signature(raw)) cached = false;
       }
       if (!cached) {
-        remove_file(mapping + "/mapping.json");
+        remove_file(mapping_manifest);
         Args args{"minimap2"}; args.insert(args.end(), params.begin(), params.end());
-        args.insert(args.end(), {"-o", alignment + ".tmp", reference});
+        const auto sam = opt.samtools_consensus ? mapping + "/reads.sam.tmp" : raw + ".tmp";
+        const auto targets = mapping + "/mapped-targets.tmp";
+        if (opt.samtools_consensus) args.insert(args.end(), {"--sam-outward-targets", targets});
+        args.insert(args.end(), {"-o", sam, reference});
         args.insert(args.end(), queries.begin(), queries.end());
         try {
           core(args, "Map assembly reads to k = " + number(k) + " contig ends (" +
                number(queries.size()) + " read libraries, one index)", true);
-          replace(alignment + ".tmp", alignment);
-        } catch (...) { remove_file(alignment + ".tmp"); throw; }
-        atomic_json(mapping + "/mapping.json", {{"configuration", configuration}, {"outputs", alignments}});
+          if (opt.samtools_consensus) {
+            samtools({"view", "-b", "-1", "-@", compression_threads, "-t", targets, "-o", raw + ".tmp", sam},
+                     "Compress filtered alignments to BAM");
+            remove_file(sam); remove_file(targets);
+          }
+          replace(raw + ".tmp", raw);
+        } catch (...) {
+          remove_file(sam); remove_file(raw + ".tmp");
+          if (opt.samtools_consensus) remove_file(targets);
+          throw;
+        }
+        Json manifest{{"configuration", configuration}, {"outputs", alignments}};
+        if (opt.samtools_consensus) manifest["bam"] = signature(raw);
+        atomic_json(mapping_manifest, manifest);
       } else log("Reuse contig-end mappings for k = " + number(k));
+      auto alignment = raw;
+      if (opt.samtools_consensus) {
+        alignment = mapping + "/reads.sorted.bam";
+        const auto sort_manifest = mapping + "/sort-bam.json";
+        const auto source = signature(raw);
+        bool sorted = cached && exists(sort_manifest) && exists(alignment) && size(alignment);
+        if (sorted) {
+          const auto previous = read_json(sort_manifest);
+          sorted = previous.value("source", Json()) == source && previous.value("bam", Json()) == signature(alignment);
+        }
+        if (!sorted) {
+          remove_file(sort_manifest);
+          const auto scratch = mapping + "/bam-sort.tmp";
+          remove_tree(scratch);
+          mkdirs(scratch);
+          try {
+            samtools({"sort", "-@", number(std::min(16, opt.num_cpu_threads)), "-m", "256M", "-l", "1",
+                      "-T", scratch + "/chunk", "-O", "bam", "-o", alignment + ".tmp", raw},
+                     "Sort filtered BAM by reference and position");
+            replace(alignment + ".tmp", alignment);
+            remove_tree(scratch);
+          } catch (...) { remove_tree(scratch); remove_file(alignment + ".tmp"); throw; }
+          atomic_json(sort_manifest, {{"source", source}, {"bam", signature(alignment)}});
+        } else log("Reuse sorted BAM for k = " + number(k));
+      }
       std::string extended = reference.substr(0, reference.size() - 3) + ".extended.fa";
       std::string stats = mapping + "/consensus.tsv";
       Args args{"endconsensus", "--independent-reads", "-t", number(opt.num_cpu_threads),
                 reference, extended + ".tmp", stats + ".tmp", alignment};
+      Args decode;
+      if (opt.samtools_consensus) {
+        args.insert(args.begin() + 1, "--reference-sorted");
+        args.back() = "-";
+        decode = {"samtools", "view", "-@", compression_threads, alignment};
+      }
       try {
-        core(args, "Build outward contig-end consensus at k = " + number(k), true);
+        core(args, "Build outward contig-end consensus at k = " + number(k), true, "", decode);
         replace(extended + ".tmp", extended); replace(extended + ".tmp.info", extended + ".info"); replace(stats + ".tmp", stats);
       } catch (...) { remove_file(extended + ".tmp"); remove_file(extended + ".tmp.info"); remove_file(stats + ".tmp"); throw; }
       Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v10"},
                      {"reference", signature(reference)}, {"alignments", Json::array({signature(alignment)})}};
+      if (opt.samtools_consensus) consensus["input_mode"] = "reference-sorted-bam";
       atomic_json(mapping + "/consensus.json", consensus);
       copy(extended, output + ".tmp"); copy(extended + ".info", output + ".info.tmp");
       replace(output + ".tmp", output); replace(output + ".info.tmp", output + ".info");
@@ -1795,7 +1885,6 @@ class Driver {
           Args args{"read2sdbg", "-k", number(first), "-m", number(opt.min_count),
                     "--host_mem", number(host_mem), "--mem_flag", number(opt.mem_flag),
                     "--output_prefix", output, "--num_cpu_threads", number(opt.num_cpu_threads), "--read_lib_file", lib()};
-          if (!opt.no_mercy && !separate_extension) args.push_back("--need_mercy");
           core(args, "Build first graph in one pass");
         });
       } else count(first, true);
@@ -1882,11 +1971,11 @@ int workflow_main(int argc, char **argv) {
     Options options = parse(argc, argv);
     if (options.test_mode && options.out_dir.empty()) {
       const char *temp = std::getenv("TMPDIR");
-      options.out_dir = temporary_directory(std::string(temp ? temp : "/tmp") + "/megahit-test-");
+      options.out_dir = temporary_directory(std::string(temp ? temp : "/tmp") + "/klong-test-");
       options.force_overwrite = true;
     }
     Driver driver(std::move(options), self);
     return driver.execute(argc, argv);
-  } catch (const std::exception &error) { std::cerr << "megahit: " << error.what() << '\n'; return 1; }
+  } catch (const std::exception &error) { std::cerr << "klong: " << error.what() << '\n'; return 1; }
 }
 }  // namespace native
