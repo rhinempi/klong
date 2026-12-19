@@ -130,7 +130,7 @@ class NativeWorkflowTest(unittest.TestCase):
         commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                     if '["--core","seq2sdbg"' in line]
         with_consensus = [args for args in commands if '--addi_contig' in args]
-        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '81', '101'])
+        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '101'])
         for k, args in zip((21, 31, 41), with_consensus):
             stage = output / f'tmp/extension/k{k}/extension-consensus'
             self.assertEqual(args[args.index('--addi_contig') + 1], str(stage / 'extensions.fa'))
@@ -142,8 +142,7 @@ class NativeWorkflowTest(unittest.TestCase):
         k81 = next(args for args in commands if args[args.index('-k') + 1] == '81')
         pool = output / 'intermediate_contigs/flanking/k81.last-assembly.contigs.fa'
         self.assertEqual(k81[k81.index('--contig') + 1], str(pool))
-        initial_extensions = output / 'tmp/extension/k21/extension-consensus/extensions.fa'
-        self.assertEqual(k81[k81.index('--addi_contig') + 1], str(initial_extensions))
+        self.assertNotIn('--addi_contig', k81)
         self.assertNotIn('--local_contig', k81)
         contigs = output / 'intermediate_contigs'
         expected_pool = list(fasta(contigs / 'k61.contigs.fa').values())
@@ -159,20 +158,25 @@ class NativeWorkflowTest(unittest.TestCase):
         checkpoint_path = output / 'checkpoints.native.json'
         checkpoints = json.loads(checkpoint_path.read_text())
         pooled = 'flanking/cut-out-graph-k41-to-k81'
-        previous_pool = pooled + '-without-consensus'
-        current_pool = pooled + '-with-initial-endmap-consensus-without-consensus'
-        checkpoints[previous_pool] = checkpoints.pop(current_pool)
-        checkpoint_path.write_text(json.dumps(checkpoints))
+        pool_only = pooled + '-without-consensus'
         options_path = output / 'options.json'
-        options = json.loads(options_path.read_text())
-        self.assertTrue(options.pop('initial_endmap_flanking_input'))
-        options_path.write_text(json.dumps(options))
-        migrated_pool = self.invoke(['--continue', '-o', output])
-        self.assertIn('Reuse native checkpoint: extension/assemble-k41', migrated_pool.stderr)
-        self.assertIn('Build cut-out flanking graph for k = 81', migrated_pool.stderr)
-        self.assertNotIn('Map assembly reads to k = 61', migrated_pool.stderr)
-        self.assertNotIn(previous_pool, json.loads(checkpoint_path.read_text()))
-        self.assertIn(current_pool, json.loads(checkpoint_path.read_text()))
+        for suffix, has_marker in (('-with-initial-endmap-consensus', True), ('-with-endmap-consensus', False)):
+            with self.subTest(previous_pool=suffix):
+                previous_pool = pooled + suffix + '-without-consensus'
+                checkpoints[previous_pool] = checkpoints.pop(pool_only)
+                checkpoint_path.write_text(json.dumps(checkpoints))
+                if has_marker:
+                    options = json.loads(options_path.read_text())
+                    options['initial_endmap_flanking_input'] = True
+                    options_path.write_text(json.dumps(options))
+                migrated_pool = self.invoke(['--continue', '-o', output])
+                self.assertIn('Reuse native checkpoint: extension/assemble-k41', migrated_pool.stderr)
+                self.assertIn('Build cut-out flanking graph for k = 81', migrated_pool.stderr)
+                self.assertNotIn('Map assembly reads to k = 61', migrated_pool.stderr)
+                checkpoints = json.loads(checkpoint_path.read_text())
+                self.assertNotIn(previous_pool, checkpoints)
+                self.assertIn(pool_only, checkpoints)
+                self.assertNotIn('initial_endmap_flanking_input', json.loads(options_path.read_text()))
         self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
         options = json.loads(options_path.read_text())
         self.assertEqual(options.pop('extension_endmap_version'), 'endmap-v2')
@@ -206,7 +210,6 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual([args[args.index('-k') + 1] for args in graphs], ['81', '91', '101', '121'])
         consensus = [args[args.index('--addi_contig') + 1] for args in graphs if '--addi_contig' in args]
         self.assertEqual(consensus, [str(output / path) for path in (
-            'tmp/extension/k21/extension-consensus/extensions.fa',
             'tmp/flanking/k91/flanking-consensus/extensions.fa',
             'tmp/flanking/k101/flanking-consensus/extensions.fa',
         )])
@@ -214,6 +217,7 @@ class NativeWorkflowTest(unittest.TestCase):
             mapping = Path(path).parent / 'flank_mapping'
             manifest = json.loads((mapping / 'consensus.json').read_text())
             self.assertEqual(manifest['input_mode'], 'reference-grouped-stream')
+        self.assertNotIn('--addi_contig', graphs[0])
         self.assertNotIn('--addi_contig', graphs[-1])
 
     def test_endmap_bam_feeds_refsort_and_reuses_alignments(self):

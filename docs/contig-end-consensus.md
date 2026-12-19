@@ -4,8 +4,7 @@ The native workflow handles mapping, consensus, and checkpoints in C++.
 New paired-read runs use Endmap and streamed consensus alongside streaming
 local assembly in the extension graphs. Endmap reads the paired-read FLASH
 exports. The first flanking graph uses the pooled initial and extension
-assembly contigs plus the saved Endmap consensus extensions from the initial
-assembly. Flanking assemblies below k100 generate Endmap consensus for the next
+assembly contigs. Flanking assemblies below k100 generate Endmap consensus for the next
 graph when there is a following round. Use `--no-endmap-flanking-consensus`
 to limit consensus inputs to extension or `--no-extension-consensus` to run
 extension with streaming local assembly and SdBG alone.
@@ -69,9 +68,7 @@ those reads are selected using the corresponding full backbone.
 
 With `--extension-k-list`, the cut-out rounds run separately before
 flanking. The first flanking round uses the pool of full assemblies from
-extension and the initial assembly that seeded it. With Endmap flanking
-consensus enabled, the graph also receives the saved initial Endmap extensions.
-Later flanking rounds use
+extension and the initial assembly that seeded it. Later flanking rounds use
 the preceding flanking assembly in full. Flanking seed graphs through k100 have no `.local.fa`;
 later graphs use consensus through k100 and local assembly above k100.
 

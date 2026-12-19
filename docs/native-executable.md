@@ -185,8 +185,7 @@ consensus extensions generated from the same source assembly using the FLASH
 read exports. Extension consensus is enabled by default. The resulting
 contigs seed the next extension round. The first flanking graph uses the
 pooled `.contigs.fa` files from the initial and extension SdBG assemblies.
-With Endmap flanking consensus enabled, it also receives the saved Endmap
-extensions from the initial assembly that seeded the first extension round.
+The extension assemblies already reflect their local and consensus inputs.
 Between flanking SdBG rounds, Klong runs streaming
 local assembly. Flanking targets above k100 also receive iterative read edges.
 Final contigs are filtered and merged in C++ without shell pipelines.
@@ -271,8 +270,6 @@ of at least 75 nt. Contigs without an extension stay available in the
 initial assembly and earlier extension assemblies. Local candidates are written
 separately to `kN.local.fa`. The first flanking k pools the initial and extension
 SdBG assemblies, including contigs shorter than the first flanking k.
-It also receives the saved initial Endmap extensions when Endmap flanking
-consensus is enabled.
 Each subsequent flanking k uses the preceding flanking assembly in full.
 The k lists can overlap
 or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and

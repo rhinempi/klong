@@ -182,8 +182,7 @@ Contig-end extension:
   --no-extension-consensus     Use local assembly and SdBG without extension consensus
   --extension-consensus-mapper endmap|minimap2  Mapper for extension consensus [endmap]
   --endmap-consensus-input stream|bam  Pipe Endmap SAM directly to refsort or retain a BAM checkpoint [stream]
-  --endmap-flanking-consensus   Add initial Endmap extensions to the first flanking graph and
-                               carry consensus from flanking assemblies below k100 forward [default]
+  --endmap-flanking-consensus   Carry consensus from flanking assemblies below k100 forward [default with Endmap extension]
   --no-endmap-flanking-consensus  Limit Endmap consensus inputs to the extension phase
   --no-debug-first-flanking-consensus  Skip first-round mapping when using Minimap2 consensus
   --no-local                   Disable read-based consensus and local assembly
@@ -901,11 +900,15 @@ class Driver {
         if (before.at(it.key()) != it.value()) changes.push_back(it.key());
     }
     auto rebuild = opt.continue_mode ? resume_rebuild(previous, changes) : Rebuild::None;
-    if (use_endmap_flanking_consensus() && !opt.initial_k_list.empty()) {
-      saved["initial_endmap_flanking_input"] = true;
-      if (opt.continue_mode && !saved_run.value("initial_endmap_flanking_input", false))
-        rebuild = std::max(rebuild, Rebuild::Flanking);
+    // Older runs could pass the initial Endmap extensions into the first flanking graph.
+    bool pooled_initial_endmap = opt.continue_mode && saved_run.value("initial_endmap_flanking_input", false);
+    for (auto it = completed.cbegin(); !pooled_initial_endmap && it != completed.cend(); ++it) {
+      const auto &key = it.key();
+      pooled_initial_endmap = key.find("flanking/cut-out-graph-k") == 0 && it.value() == true &&
+          (key.find("-with-initial-endmap-consensus") != std::string::npos ||
+           key.find("-with-endmap-consensus") != std::string::npos);
     }
+    if (pooled_initial_endmap) rebuild = std::max(rebuild, Rebuild::Flanking);
     if (opt.extension_consensus && opt.extension_consensus_mapper == "endmap") {
       saved["extension_endmap_version"] = kEndmapVersion;
       if (opt.continue_mode && !opt.no_local && !opt.extension_k_list.empty() &&
@@ -1812,9 +1815,8 @@ class Driver {
     });
   }
   enum class CutOutStage { Ends, Pool, Whole };
-  std::string cut_out_transition(int from, int to, const std::string &source, bool seeding,
-                                 Args &earlier_assemblies, CutOutStage stage,
-                                 const std::string &initial_consensus = "") {
+  void cut_out_transition(int from, int to, const std::string &source, bool seeding,
+                          Args &earlier_assemblies, CutOutStage stage) {
     const bool follow_pool = stage == CutOutStage::Whole;
     const bool with_local = use_local_input(assembly_phase, to);
     const bool local_ends = assembly_phase == Phase::Extension && opt.local_extension &&
@@ -1823,7 +1825,6 @@ class Driver {
     const std::string transition = "k" + number(from) + "-to-k" + number(to);
     std::string backbone, local_input, consensus_input;
     if (stage == CutOutStage::Pool) {
-      consensus_input = initial_consensus;
       const auto combined = contig(to) + ".last-assembly";
       backbone = combined + ".contigs.fa";
       checkpoint("cut-out-combine-" + transition, {backbone, backbone + ".info"}, [&]() {
@@ -1873,8 +1874,7 @@ class Driver {
     auto key = (local_ends ? (!consensus_input.empty() ? "cut-out-local-and-consensus-extension-graph-" :
                                                        "cut-out-local-extension-graph-") :
                             follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
-    if (stage == CutOutStage::Pool && !consensus_input.empty()) key += "-with-initial-endmap-consensus";
-    else if (!local_ends && !consensus_input.empty()) key += "-with-endmap-consensus";
+    if (!local_ends && !consensus_input.empty()) key += "-with-endmap-consensus";
     checkpoint(graph_checkpoint(key, assembly_phase, to), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"};
       auto common = graph_options(to, output, from);
@@ -1883,13 +1883,10 @@ class Driver {
       args.insert(args.end(), {"--contig", backbone});
       if (!local_input.empty()) args.insert(args.end(), {"--local_contig", local_input});
       if (!consensus_input.empty()) args.insert(args.end(), {"--addi_contig", consensus_input});
-      if (stage == CutOutStage::Pool && !consensus_input.empty())
-        log("Add saved initial Endmap extensions to flanking k = " + number(to));
       core(args, "Build cut-out " + std::string(assembly_phase == Phase::Extension ? "extension" : "flanking") +
                  " graph for k = " + number(to));
     });
     assemble(to, output);
-    return consensus_input;
   }
   void flanking_cut_out(int from, int to, const std::string &source, bool seeding, Args &earlier_assemblies) {
     const auto &ks = opt.flanking_k_list;
@@ -1899,7 +1896,6 @@ class Driver {
   }
   int run_extension_and_flanking(int current, bool initial_seed) {
     Args earlier_assemblies;
-    std::string initial_consensus;
     auto source = contig(current);
     auto extension_input = source + ".contigs.fa";
     const bool local_only = opt.local_extension && !opt.extension_sdbg && !opt.no_local;
@@ -1917,8 +1913,7 @@ class Driver {
         if (size(output)) extension_input = output;
         else log("No outward extensions at k = " + number(next) + ". Reuse the previous ends for the next round");
       } else {
-        const auto consensus = cut_out_transition(current, next, source, seeding, earlier_assemblies, CutOutStage::Ends);
-        if (seeding && use_endmap_flanking_consensus()) initial_consensus = consensus;
+        cut_out_transition(current, next, source, seeding, earlier_assemblies, CutOutStage::Ends);
       }
       current = next;
       source = contig(current);
@@ -1927,7 +1922,7 @@ class Driver {
     start_flanking();
     const int first = opt.flanking_k_list.front();
     log("Start pooled flanking at k = " + number(first) + " from extension k = " + number(current));
-    cut_out_transition(current, first, source, true, earlier_assemblies, CutOutStage::Pool, initial_consensus);
+    cut_out_transition(current, first, source, true, earlier_assemblies, CutOutStage::Pool);
     current = first;
     for (int next : opt.flanking_k_list) if (next > current) {
       cut_out_transition(current, next, contig(current), false, earlier_assemblies, CutOutStage::Whole);
