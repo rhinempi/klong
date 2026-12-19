@@ -38,6 +38,7 @@ struct LocalAsmOption {
   uint32_t sparsity{8};
   double similarity{0.8};
   uint32_t min_mapping_len{75};
+  bool extend_ends{false};
 
   uint32_t num_threads{0};
   std::string output_file;

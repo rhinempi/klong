@@ -5,8 +5,12 @@ It uses MEGAHIT's succinct de Bruijn graph (SdBG) assembly core and iterative
 edge extraction, with GGCAT for initial read counting and compaction. Klong runs
 initial assembly, extension, and flanking. Each preset uses one k-mer size for
 initial assembly. Custom initial schedules can use multiple sizes with edge
-reduction. Klong maps reads to contig ends to build consensus extensions and
-includes optimizations for edge deduplication and graph cleaning.
+reduction. Each extension round uses streaming local assembly to extend contig
+ends before building and assembling an SdBG. With paired-read FLASH exports,
+the graph also receives outward consensus extensions from Endmap alignments
+in sorted BAM. Consensus from flanking assemblies below k100 also contributes
+to subsequent flanking graphs. Klong includes
+optimizations for edge deduplication and graph cleaning.
 
 [Native workflow and options](docs/native-executable.md) ·
 [Contig-end consensus](docs/contig-end-consensus.md) ·
@@ -17,13 +21,13 @@ includes optimizations for edge deduplication and graph cleaning.
 ### Prerequisites
 
 -   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, C/C++11 compilers with OpenMP, Rust/Cargo 1.94 or newer, and `patch`.
--   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2). FLASH, Minimap2, the GGCAT helper, and optional pigz are built with Klong. Python is only needed for the optional regression-test harness.
+-   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2) and `samtools` on PATH for paired-read extension consensus. Endmap, FLASH, Minimap2, the GGCAT helper, and optional pigz are built with Klong. Python is only needed for the optional regression-test harness.
 
 Install Rust with Cargo, then install the system packages on Ubuntu/Debian.
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev
+sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev samtools
 ```
 
 ```sh
@@ -81,6 +85,10 @@ the intermediate graphs, mappings, and consensus files for inspection.
 - Paired FASTQ libraries are merged with bundled FLASH by default. Both
   the merged reads and the unmerged mates feed the binary library and
   consensus mapping. Use `--no-merge-pairs` for paired FASTA.
+- Endmap and reference-sorted BAM consensus supply extra graph inputs during
+  extension and flanking. Use `--no-endmap-flanking-consensus` to limit consensus
+  inputs to extension or `--no-extension-consensus` to run extension with
+  streaming local assembly and SdBG alone.
 - Core utilities are available as subcommands, including `klong minimap2`,
   `klong flash`, and `klong contig2fastg`. Edge reports are opt-in through
   `prefixbf --human_readable 1` or `KLONG_HUMAN_READABLE_OUTPUT=1` for direct

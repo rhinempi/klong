@@ -33,6 +33,7 @@ LIST(APPEND OTHER_SOURCE
         src/main_local_assemble.cpp
         src/main_sdbg_build.cpp
         src/iterate/contig_end_consensus.cpp
+        src/iterate/contig_end_mapper.cpp
         src/utils/options_description.cpp
         )
 

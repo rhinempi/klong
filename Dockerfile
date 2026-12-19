@@ -15,6 +15,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libgomp1 \
     make \
     patch \
+    samtools \
     zlib1g-dev && \
     curl --proto '=https' --tlsv1.2 -fsSLo /tmp/rustup-init.sh https://sh.rustup.rs && \
     sh /tmp/rustup-init.sh -y --profile minimal --default-toolchain 1.94.0 && \

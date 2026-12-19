@@ -43,15 +43,18 @@ class MappingResultCollector {
   }
 
   unsigned AddSingle(const MappingRecord &rec, int32_t contig_len,
-                     int32_t read_len, int32_t local_range, uint64_t offset) {
+                     int32_t read_len, int32_t local_range, uint64_t offset,
+                     uint8_t outward_ends = 3) {
     if (rec.contig_to < local_range && rec.query_from != 0 &&
         rec.query_to == read_len - 1) {
+      if (!(outward_ends & 1)) return 0;
       Add(rec.contig_id, 0, EncodeMappingRead(
           rec.contig_to, 0, rec.mismatch, rec.strand, rec.query_id), offset);
       return 1;
     }
     if (rec.contig_from + local_range >= contig_len &&
         rec.query_to < read_len - 1 && rec.query_from == 0) {
+      if (!(outward_ends & 2)) return 0;
       Add(rec.contig_id, 1, EncodeMappingRead(
           contig_len - 1 - rec.contig_from, 0, rec.mismatch, rec.strand,
           rec.query_id), offset);
@@ -62,15 +65,17 @@ class MappingResultCollector {
 
   unsigned AddMate(const MappingRecord &rec1, const MappingRecord &rec2,
                    int32_t contig_len, uint64_t mate_id, int32_t local_range,
-                   uint64_t mate_offset) {
+                   uint64_t mate_offset, uint8_t outward_ends = 3) {
     if (rec2.valid && rec2.contig_id == rec1.contig_id) return 0;
 
     if (rec1.contig_to < local_range && rec1.strand == 1) {
+      if (!(outward_ends & 1)) return 0;
       Add(rec1.contig_id, 0, EncodeMappingRead(
           rec1.contig_to, 1, rec1.mismatch, rec1.strand, mate_id), mate_offset);
       return 1;
     }
     if (rec1.contig_from + local_range >= contig_len && rec1.strand == 0) {
+      if (!(outward_ends & 2)) return 0;
       Add(rec1.contig_id, 1, EncodeMappingRead(
           contig_len - 1 - rec1.contig_from, 1, rec1.mismatch, rec1.strand,
           mate_id), mate_offset);

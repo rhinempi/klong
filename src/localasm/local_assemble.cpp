@@ -168,19 +168,21 @@ void MapReadBatch(const HashMapper &mapper, const SeqPackage &batch,
     if (rec1.valid) {
       ++mapped;
       auto contig_len = mapper.refseq().GetSeqView(rec1.contig_id).length();
+      const auto outward_ends = mapper.outward_ends(rec1.contig_id);
       added += collector.AddSingle(rec1, contig_len, seq1.length(),
-                                   local_range, offsets[i]);
+                                   local_range, offsets[i], outward_ends);
       if (paired) {
         added += collector.AddMate(rec1, rec2, contig_len, rec2.query_id,
-                                   local_range, offsets[i + 1]);
+                                   local_range, offsets[i + 1], outward_ends);
       }
     }
     if (rec2.valid) {
       ++mapped;
       auto contig_len = mapper.refseq().GetSeqView(rec2.contig_id).length();
-      added += collector.AddSingle(rec2, contig_len, len2, local_range, offsets[i + 1]);
+      const auto outward_ends = mapper.outward_ends(rec2.contig_id);
+      added += collector.AddSingle(rec2, contig_len, len2, local_range, offsets[i + 1], outward_ends);
       added += collector.AddMate(rec2, rec1, contig_len, rec1.query_id,
-                                 local_range, offsets[i]);
+                                 local_range, offsets[i], outward_ends);
     }
   }
   num_mapped += mapped;
@@ -240,6 +242,18 @@ class PackedReads {
 
   int fd_;
 };
+
+std::string OutwardExtension(Sequence &contig, const std::string &anchor, bool extend_right) {
+  for (int orientation = 0; orientation < 2; ++orientation) {
+    if (orientation) contig.ReverseComplement();
+    const auto sequence = contig.str();
+    const auto match = extend_right ? sequence.find(anchor) : sequence.rfind(anchor);
+    if (match == std::string::npos) continue;
+    if (extend_right && match + anchor.size() < sequence.size()) return sequence.substr(match);
+    if (!extend_right && match > 0) return sequence.substr(0, match + anchor.size());
+  }
+  return {};
+}
 
 void AssembleAndOutput(const HashMapper &mapper, const PackedReads &packed_reads,
                        MappingResultCollector &collector, int32_t local_range,
@@ -316,10 +330,14 @@ void AssembleAndOutput(const HashMapper &mapper, const PackedReads &packed_reads
       LaunchIDBA(reads, contig_end, out_contigs, out_contig_infos, opt.kmin,
                  opt.kmax, opt.step, contig_graph);
 
+      const auto anchor = opt.extend_ends ? contig_end.str() : std::string();
       for (size_t j = 0; j < out_contigs.size(); ++j) {
-        if (out_contigs[j].size() > opt.min_contig_len &&
-            out_contigs[j].size() > opt.kmax) {
-          writer.WriteLocalContig(out_contigs[j].str(), cid, strand, j);
+        const auto min_length = std::max(opt.min_contig_len, opt.kmax);
+        if (out_contigs[j].size() > min_length) {
+          const auto sequence = opt.extend_ends ?
+              OutwardExtension(out_contigs[j], anchor, strand != 0) : out_contigs[j].str();
+          if (sequence.size() > min_length)
+            writer.WriteLocalContig(sequence, cid, strand, j, opt.extend_ends);
         }
       }
     }
@@ -334,10 +352,14 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
   timer.start();
   HashMapper mapper;
   mapper.LoadAndBuild(opt.contig_file, opt.min_contig_len, opt.seed_kmer,
-                      opt.sparsity);
+                      opt.sparsity, opt.extend_ends);
   mapper.SetMappingThreshold(opt.min_mapping_len, opt.similarity);
   timer.stop();
   xinfo("Hash mapper construction time elapsed: {}\n", timer.elapsed());
+  if (opt.extend_ends && mapper.refseq().seq_count() == 0) {
+    ContigWriter writer(opt.output_file);
+    return;
+  }
 
   SequenceLibCollection libraries(opt.lib_file_prefix);
   libraries.ReadMetadata();

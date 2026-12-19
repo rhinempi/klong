@@ -1,12 +1,44 @@
 # Contig-End Mapping and Consensus
 
 The native workflow handles mapping, consensus, and checkpoints in C++.
-See [native executable and resume details](native-executable.md).
+New paired-read runs use Endmap and sorted-BAM consensus alongside streaming
+local assembly in the extension graphs. Endmap reads the paired-read FLASH
+exports. The first flanking graph uses the pooled initial and extension
+assembly contigs. Flanking assemblies below k100 generate Endmap consensus for the next
+graph when there is a following round. Use `--no-endmap-flanking-consensus`
+to limit consensus inputs to extension or `--no-extension-consensus` to run
+extension with streaming local assembly and SdBG alone.
 
-The default schedule starts with initial assembly at k61, runs cut-out
+## Strict contig-end mapping
+
+Endmap is the default ungapped mapper for the extension consensus rounds. It accepts outward
+overlaps of at least 20 bases by default. The substitution limits are zero
+through 39 aligned bases, one at 40–78 bases, two at 79–117 bases, and three
+from 118 bases onward.
+Aligned positions require A, C, G, or T on both sides. A read receives one SAM
+alignment when it has a unique best placement across both strands. Longer
+overlaps rank first, followed by fewer substitutions.
+
+```sh
+klong endmap -t 16 -o reads.sam ends.fa reads.fq.gz
+```
+
+The standalone command accepts plain or gzip FASTA and FASTQ. Use
+`--min-overlap N` to change the minimum, with 19 as the lowest supported value.
+The mapper indexes up to four disjoint 19-base seeds at each eligible end.
+Every overlap covers one more seed than its allowed substitutions, leaving at
+least one seed intact. An exact-seed prefilter and minimizer buckets narrow the
+candidate set before the mapper verifies the overlap. It packs reference
+bases and maps bounded read batches in parallel. `--targets FILE` writes the
+dictionary of mapped reference names and lengths separately from the SAM so
+the extension workflow can hand a compact dictionary to samtools.
+
+## Minimap2 contig-end mapping
+
+With Minimap2 consensus enabled, the default k schedule starts at k61 and runs cut-out
 extension at k21, k31, and k41, then flanks at k81, k101, k121, and k141.
 The first flanking graph pools full contigs from initial assembly and
-extension, with Minimap2 consensus enabled by default. Subsequent flanking
+extension. Subsequent flanking
 targets above k100 use local de Bruijn graph assembly and iterative read edges.
 
 During extension and after the first flanking graph through k100, consensus runs:
@@ -23,7 +55,7 @@ During extension and after the first flanking graph through k100, consensus runs
    input, following the configured flanking list. At these k values, iterative
    read edges are off by default; `--flanking-read-edges` enables them.
 
-In the default workflow, contigs from initial assembly seed only the first
+Contigs from initial assembly seed only the first
 flanking graph. Later graphs use the previous flanking assembly and local
 sequences from it, even when the next flanking k equals an initial assembly k.
 
@@ -93,8 +125,13 @@ next graph builder applies its usual minimum sequence length of next_k + 1.
 
 ## BAM Mapping and Streaming Consensus
 
-Enable `--samtools-consensus` with `samtools` on PATH. The mapper stages the
-filtered SAM and records the reference names and lengths used by its retained
+Use `--samtools-consensus` with `samtools` on PATH for Minimap2 and sorted BAM
+consensus. Use `--no-samtools-consensus` for Minimap2 and unsorted SAM.
+Existing runs resume with their saved mode. Use
+`--extension-consensus --extension-consensus-mapper endmap --endmap-flanking-consensus`
+to select the current paired-read default on continuation.
+
+The mapper stages the filtered SAM and records the reference names and lengths used by its retained
 alignments. Samtools uses that dictionary to write compressed `reads.bam`.
 The dictionary preserves FASTA order and omits unused references. Klong
 removes the staged SAM and dictionary after conversion.

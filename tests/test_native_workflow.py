@@ -68,12 +68,251 @@ class NativeWorkflowTest(unittest.TestCase):
                  explicit_merge=True, lighter=False, env=None):
         output = self.root / label
         inputs = reads or ['-1', self.first, '-2', self.second]
-        self.invoke(inputs + (['--keep-tmp-files'] if keep else []) +
+        self.invoke(inputs + ['--no-samtools-consensus'] + (['--keep-tmp-files'] if keep else []) +
                     (['--k-list', k_list] if k_list else []) + (['--merge-pairs'] if explicit_merge else []) +
                     (['--lighter'] if lighter else []) + [
                               '--min-contig-len', '80', '-t', '2', '-m', '200000000',
                               '-o', output] + list(extra), binary=binary, env=env)
         return output
+
+    def test_paired_minimap2_consensus_can_use_sorted_bam(self):
+        if not shutil.which('samtools'):
+            self.skipTest('samtools is required to exercise the BAM consensus path')
+        output = self.root / 'bam consensus'
+        env = dict(self.environment, PATH=os.environ['PATH'])
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '1', '--samtools-consensus',
+                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output], env=env)
+        self.assertTrue(json.loads((output / 'options.json').read_text())['samtools_consensus'])
+        mapping = output / 'tmp/k51/flank_mapping'
+        self.assertTrue((mapping / 'reads.sorted.bam').is_file())
+        self.assertEqual(json.loads((mapping / 'consensus.json').read_text())['input_mode'],
+                         'reference-sorted-bam')
+        resumed = self.invoke(['--continue', '-o', output])
+        self.assertIn('Assembly already completed:', resumed.stderr)
+
+    def test_default_extension_consensus_reports_missing_samtools(self):
+        output = self.root / 'missing samtools'
+        result = self.invoke(['-1', self.first, '-2', self.second, '--presets', '1',
+                              '-t', '2', '-m', '200000000', '-o', output], check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('BAM consensus requires a working samtools on PATH', result.stderr)
+        self.assertIn('--no-extension-consensus', result.stderr)
+        self.assertFalse((output / 'tmp/flash').exists())
+
+    def test_default_endmap_adds_sorted_bam_consensus_to_extension_and_low_k_flanking(self):
+        if not shutil.which('samtools'):
+            self.skipTest('samtools is required to exercise extension consensus')
+        output = self.root / 'extension consensus'
+        env = dict(self.environment, PATH=os.environ['PATH'])
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
+                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output], env=env)
+        options = json.loads((output / 'options.json').read_text())
+        self.assertTrue(options['local_extension'] and options['extension_consensus'])
+        self.assertEqual(options['extension_consensus_mapper'], 'endmap')
+        self.assertTrue(options['endmap_flanking_consensus'])
+        self.assertTrue(options['samtools_consensus'])
+        log = (output / 'log').read_text()
+        self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', log), ['61', '21', '31', '81'])
+        self.assertEqual(log.count('End mapper index:'), 4)
+        self.assertNotIn('["--core","minimap2"', log)
+        self.assertEqual(re.findall(r'Local assembly for extension k = (\d+)', log), ['21', '31', '41'])
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if '["--core","seq2sdbg"' in line]
+        with_consensus = [args for args in commands if '--addi_contig' in args]
+        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '101'])
+        for k, args in zip((21, 31, 41), with_consensus):
+            stage = output / f'tmp/extension/k{k}/extension-consensus'
+            self.assertEqual(args[args.index('--addi_contig') + 1], str(stage / 'extensions.fa'))
+            self.assertIn('--local_contig', args)
+            self.assertTrue((stage / 'flank_mapping/reads.sorted.bam').is_file())
+            manifest = json.loads((stage / 'flank_mapping/consensus.json').read_text())
+            self.assertEqual(manifest['input_mode'], 'reference-sorted-bam')
+        k81 = next(args for args in commands if args[args.index('-k') + 1] == '81')
+        pool = output / 'intermediate_contigs/flanking/k81.last-assembly.contigs.fa'
+        self.assertEqual(k81[k81.index('--contig') + 1], str(pool))
+        self.assertNotIn('--addi_contig', k81)
+        self.assertNotIn('--local_contig', k81)
+        contigs = output / 'intermediate_contigs'
+        expected_pool = list(fasta(contigs / 'k61.contigs.fa').values())
+        for k in (21, 31, 41):
+            expected_pool.extend(fasta(contigs / f'extension/k{k}.contigs.fa').values())
+        self.assertCountEqual(fasta(pool).values(), expected_pool)
+        k101 = with_consensus[-1]
+        flanking_stage = output / 'tmp/flanking/k101/flanking-consensus'
+        self.assertEqual(k101[k101.index('--addi_contig') + 1], str(flanking_stage / 'extensions.fa'))
+        self.assertIn('--local_contig', k101)
+        self.assertTrue((flanking_stage / 'flank_mapping/reads.sorted.bam').is_file())
+        self.assertEqual(re.findall(r'Local assembly for flanking k = (\d+)', log), ['101', '121', '141'])
+        checkpoint_path = output / 'checkpoints.native.json'
+        checkpoints = json.loads(checkpoint_path.read_text())
+        pooled = 'flanking/cut-out-graph-k41-to-k81'
+        displaced = pooled + '-with-endmap-consensus-without-consensus'
+        checkpoints[displaced] = checkpoints.pop(pooled + '-without-consensus')
+        checkpoint_path.write_text(json.dumps(checkpoints))
+        migrated_pool = self.invoke(['--continue', '-o', output], env=env)
+        self.assertIn('Reuse native checkpoint: extension/assemble-k41', migrated_pool.stderr)
+        self.assertIn('Build cut-out flanking graph for k = 81', migrated_pool.stderr)
+        self.assertNotIn(displaced, json.loads(checkpoint_path.read_text()))
+        stages = [output / f'tmp/extension/k{k}/extension-consensus' for k in (21, 31, 41)]
+        for stage in stages + [flanking_stage]:
+            manifest = stage / 'flank_mapping/mapping-bam.json'
+            data = json.loads(manifest.read_text())
+            self.assertEqual(data['configuration']['version'], 'endmap-v2')
+            data['configuration']['version'] = 'endmap-v1'
+            manifest.write_text(json.dumps(data))
+        options_path = output / 'options.json'
+        options = json.loads(options_path.read_text())
+        self.assertEqual(options.pop('extension_endmap_version'), 'endmap-v2')
+        options_path.write_text(json.dumps(options))
+        migrated = self.invoke(['--continue', '-o', output], env=env)
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', migrated.stderr)
+        self.assertEqual(migrated.stderr.count('End mapper index:'), 4)
+        minimap = self.invoke(['--continue', '--extension-consensus-mapper', 'minimap2', '-o', output], env=env)
+        self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', minimap.stderr), ['61', '21', '31'])
+        self.assertNotIn('End mapper index:', minimap.stderr)
+        resumed = self.invoke(['--continue', '--no-extension-consensus', '-o', output])
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', resumed.stderr)
+        self.assertIn('Build cut-out extension graph for k = 21', resumed.stderr)
+        self.assertNotIn('Map assembly reads to', resumed.stderr)
+
+    def test_endmap_flanking_consensus_maps_low_k_sources_after_pooling(self):
+        if not shutil.which('samtools'):
+            self.skipTest('samtools is required to exercise Endmap flanking consensus')
+        output = self.root / 'Endmap flanking consensus'
+        env = dict(self.environment, PATH=os.environ['PATH'])
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2', '--flanking-k-list', '81,91,101,121',
+                     '--no-endmap-flanking-consensus', '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output], env=env)
+        log_path = output / 'log'
+        previous_log = log_path.read_text()
+        result = self.invoke(['--continue', '--endmap-flanking-consensus', '-o', output], env=env)
+        self.assertIn('Reuse native checkpoint: extension/assemble-k41', result.stderr)
+        self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', result.stderr), ['81', '91'])
+        self.assertEqual(re.findall(r'Local assembly for flanking k = (\d+)', result.stderr), ['91', '101', '121'])
+        log = log_path.read_text()[len(previous_log):]
+        graphs = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                  if '["--core","seq2sdbg"' in line]
+        self.assertEqual([args[args.index('-k') + 1] for args in graphs], ['81', '91', '101', '121'])
+        consensus = [args[args.index('--addi_contig') + 1] for args in graphs if '--addi_contig' in args]
+        self.assertEqual(consensus, [str(output / path) for path in (
+            'tmp/flanking/k91/flanking-consensus/extensions.fa',
+            'tmp/flanking/k101/flanking-consensus/extensions.fa',
+        )])
+        for path in consensus:
+            mapping = Path(path).parent / 'flank_mapping'
+            manifest = json.loads((mapping / 'consensus.json').read_text())
+            self.assertEqual(manifest['input_mode'], 'reference-sorted-bam')
+        self.assertNotIn('--addi_contig', graphs[0])
+        self.assertNotIn('--addi_contig', graphs[-1])
+
+    def test_strict_endmap_matches_exhaustive_ungapped_overlaps(self):
+        rng = random.Random(37)
+        complement = str.maketrans('ACGTN', 'TGCAN')
+        references = {
+            name: ''.join(rng.choices('ACGT', k=length))
+            for name, length in [('left|start', 145), ('right|end', 145), ('short', 24), ('two_sided', 130)]
+        }
+        references['duplicate'] = references['short']
+        reads = []
+        for name, seq in references.items():
+            if name == 'duplicate':
+                continue
+            for length in (19, 20, 39, 40, 78, 79, 117, 118, 130):
+                if length > len(seq):
+                    continue
+                for right in (False, True):
+                    overlap = seq[-length:] if right else seq[:length]
+                    clip = ''.join(rng.choices('ACGT', k=11))
+                    for edits in ((), (0,), (length - 1,), (0, 19), (0, 19, 60), (0, 1, 2, 3)):
+                        if any(pos >= length for pos in edits):
+                            continue
+                        edited = list(overlap)
+                        for pos in edits:
+                            pos = length - 1 - pos if right else pos
+                            edited[pos] = rng.choice('ACGT'.replace(edited[pos], ''))
+                        sequence = ''.join(edited)
+                        query = sequence + clip if right else clip + sequence
+                        reads.extend([query, query.translate(complement)[::-1]])
+        reads.extend([references['left|start'][15:65], 'N' * 70, 'A' * 50])
+        read_path, ref_path = self.root / 'endmap.fq.gz', self.root / 'endmap.fa'
+        ref_path.write_text(''.join(f'>{name}\n{seq}\n' for name, seq in references.items()))
+        with gzip.open(read_path, 'wt') as destination:
+            destination.write(fastq([(f'q{i}', seq) for i, seq in enumerate(reads)]))
+        expected = {}
+        for i, original in enumerate(reads):
+            candidates = []
+            for strand, query in [(0, original), (16, original.translate(complement)[::-1])]:
+                for name, ref in references.items():
+                    for offset in range(20 - len(query), len(ref) - 19):
+                        if not ((offset < 0 and not name.endswith('|end')) or
+                                (offset + len(query) > len(ref) and not name.endswith('|start'))):
+                            continue
+                        r, q = max(0, offset), max(0, -offset)
+                        length = min(len(ref) - r, len(query) - q)
+                        overlap = query[q:q + length]
+                        mismatch = sum(a != b for a, b in zip(overlap, ref[r:r + length]))
+                        limit = sum(length >= threshold for threshold in (40, 79, 118))
+                        if 'N' in overlap or mismatch > limit:
+                            continue
+                        right = len(query) - q - length
+                        cigar = (f'{q}S' if q else '') + f'{length}M' + (f'{right}S' if right else '')
+                        candidates.append(((-length, mismatch), (strand, name, r + 1, cigar, query, mismatch)))
+            candidates.sort()
+            if candidates and (len(candidates) == 1 or candidates[0][0] != candidates[1][0]):
+                expected[f'q{i}'] = candidates[0][1]
+        self.assertEqual({hit[-1] for hit in expected.values()}, {0, 1, 2, 3})
+        serial = self.invoke(['endmap', '-t', '1', ref_path, read_path]).stdout
+        parallel = self.invoke(['endmap', '-t', '4', ref_path, read_path]).stdout
+        self.assertEqual(serial, parallel)
+        actual = {}
+        for line in serial.splitlines():
+            if line.startswith('@'):
+                continue
+            read, flag, ref, pos, _, cigar, _, _, _, sequence, quality, nm = line.split('\t')
+            self.assertEqual(len(sequence), len(quality))
+            self.assertNotIn(read, actual)
+            self.assertTrue(nm.startswith('NM:i:'))
+            actual[read] = (int(flag), ref, int(pos), cigar, sequence, int(nm[5:]))
+        self.assertEqual(actual, expected)
+
+    def test_local_extension_without_consensus_builds_and_assembles_sdbg(self):
+        output = self.root / 'local extension schedule'
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2', '--no-extension-consensus',
+                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
+        options = json.loads((output / 'options.json').read_text())
+        self.assertTrue(options['local_extension'])
+        self.assertTrue(options['extension_sdbg'])
+        log = (output / 'log').read_text()
+        self.assertNotIn('Map assembly reads to', log)
+        self.assertEqual(re.findall(r'Assemble contigs from SdBG for k = (\d+)', log),
+                         ['61', '21', '31', '41', '81', '101', '121', '141'])
+        self.assertEqual(re.findall(r'Local assembly for extension k = (\d+)', log), ['21', '31', '41'])
+        self.assertEqual(re.findall(r'Local assembly for flanking k = (\d+)', log), ['101', '121', '141'])
+        extension = output / 'intermediate_contigs/extension'
+        for k, source in ((21, output / 'intermediate_contigs/k61'), (31, extension / 'k21'),
+                          (41, extension / 'k31')):
+            local = str(source) + '.local.fa'
+            self.assertTrue(Path(local).exists())
+            command = next(json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                           if '["--core","seq2sdbg"' in line and f'/extension/k{k}/' in line)
+            self.assertEqual(command[command.index('--local_contig') + 1], local)
+            self.assertEqual(command[command.index('--contig') + 1], str(source) + '.end-contigs.fa')
+            self.assertLess(log.index(f'Local assembly for extension k = {k}'),
+                            log.index(f'Assemble contigs from SdBG for k = {k}'))
+        pooled = fasta(output / 'intermediate_contigs/flanking/k81.last-assembly.contigs.fa')
+        initial = fasta(output / 'intermediate_contigs/k61.contigs.fa')
+        self.assertTrue(initial)
+        expected_pool = list(initial.values())
+        for k in (21, 31, 41):
+            expected_pool.extend(fasta(extension / f'k{k}.contigs.fa').values())
+        self.assertCountEqual(pooled.values(), expected_pool)
+        final = output / 'final.contigs.fa'
+        original = final.read_bytes()
+        final.unlink()
+        (output / 'done').unlink()
+        resumed = self.invoke(['--continue', '-o', output])
+        self.assertIn('Reuse native checkpoint: extension/extend-contig-ends-k61-to-k21', resumed.stderr)
+        self.assertIn('Reuse native checkpoint: extension/cut-out-local-extension-graph-k61-to-k21', resumed.stderr)
+        self.assertEqual(final.read_bytes(), original)
 
     def test_native_elf_and_direct_core_dispatch(self):
         with self.binary.open('rb') as source:
@@ -202,7 +441,8 @@ class NativeWorkflowTest(unittest.TestCase):
         right = self.root / 'shortened mate.fq'
         right.write_text(fastq(self.right[:-1]))
         output = self.root / 'unequal mates'
-        result = self.invoke(['-1', self.first, '-2', right, '--no-lighter', '-t', 2, '-o', output], check=False)
+        result = self.invoke(['-1', self.first, '-2', right, '--no-lighter', '--no-samtools-consensus',
+                              '-t', 2, '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertFalse((output / 'done').exists())
         for name in ('merged.json', 'assembly_inputs.json'):
@@ -292,7 +532,8 @@ class NativeWorkflowTest(unittest.TestCase):
         bad = self.root / 'parallel invalid.fq'
         bad.write_text('@r/1\nACGT\n+\n')
         output = self.root / 'parallel flash failure'
-        result = self.invoke(['--12', f'{good},{bad}', '--no-lighter', '-t', 2, '--flash-min-workers', 1,
+        result = self.invoke(['--12', f'{good},{bad}', '--no-lighter', '--no-samtools-consensus',
+                              '-t', 2, '--flash-min-workers', 1,
                               '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('library.1.flash.log', result.stderr)
@@ -387,7 +628,8 @@ class NativeWorkflowTest(unittest.TestCase):
         source = self.root / 'lighter invalid.fq'
         source.write_text('@truncated\nACGT\n+\n')
         output = self.root / 'lighter failure'
-        result = self.invoke(['--12', source, '--lighter', '-t', 1, '-o', output], check=False)
+        result = self.invoke(['--12', source, '--lighter', '--no-samtools-consensus',
+                              '-t', 1, '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('invalid or oversized four-line FASTQ', (output / 'tmp/lighter/library.0.lighter.log').read_text())
         self.assertIn('with Lighter (2 threads)', (output / 'log').read_text())
@@ -615,6 +857,8 @@ class NativeWorkflowTest(unittest.TestCase):
         self.invoke(['--continue', '-o', output])
         self.assertEqual(json.loads(options_path.read_text())['merge_dedup'], 'bloom')
         del options['merge_dedup']
+        del options['samtools_consensus']
+        del options['local_extension']
         for key in ('initial_k_list', 'flanking_k_list', 'legacy_k_list',
                     'initial_k_list_set', 'flanking_k_list_set'):
             options.pop(key, None)
@@ -624,7 +868,10 @@ class NativeWorkflowTest(unittest.TestCase):
         final.unlink()
         (output / 'done').unlink()
         self.invoke(['--continue', '-o', output])
-        self.assertEqual(json.loads(options_path.read_text())['merge_dedup'], 'bloom')
+        saved = json.loads(options_path.read_text())
+        self.assertEqual(saved['merge_dedup'], 'bloom')
+        self.assertFalse(saved['samtools_consensus'])
+        self.assertFalse(saved['local_extension'])
         self.assertEqual(final.read_bytes(), before)
 
     def test_numbered_assembly_presets(self):
@@ -1992,7 +2239,8 @@ class NativeWorkflowTest(unittest.TestCase):
             self.skipTest('the binary has no bundled pigz to unpack')
         output = self.root / 'unavailable pigz directory'
         env = dict(self.environment, TMPDIR=str(self.root / 'missing parent'))
-        self.invoke(['-1', self.first, '-2', self.second, '--no-lighter', '--k-list', '61,79',
+        self.invoke(['-1', self.first, '-2', self.second, '--no-lighter', '--no-samtools-consensus',
+                     '--k-list', '61,79',
                      '-t', 2, '-m', '200000000', '-o', output], env=env)
         log = (output / 'log').read_text()
         self.assertIn('Optional pigz unavailable:', log)

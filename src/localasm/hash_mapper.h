@@ -6,6 +6,7 @@
 #define MEGAHIT_LOCALASM_HASH_MAPPER_H
 
 #include <cstdint>
+#include <vector>
 
 #include "parallel_hashmap/phmap.h"
 #include "sequence/kmer_plus.h"
@@ -46,7 +47,7 @@ class HashMapper {
   using TMapper = phmap::flat_hash_map<TKmer, uint64_t, KmerHash>;
 
   void LoadAndBuild(const std::string &contig_file, int32_t min_len,
-                    int32_t seed_kmer_size, int32_t sparsity);
+                    int32_t seed_kmer_size, int32_t sparsity, bool extend_ends = false);
 
   void SetMappingThreshold(int32_t mapping_len, double similarity) {
     min_mapped_len_ = mapping_len;
@@ -56,6 +57,9 @@ class HashMapper {
   MappingRecord TryMap(const SeqPackage ::SeqView &seq_view) const;
 
   const SeqPackage &refseq() const { return refseq_; }
+  uint8_t outward_ends(size_t id) const {
+    return outward_ends_.empty() ? 3 : outward_ends_[id];
+  }
 
  private:
   int32_t Match(const SeqPackage::SeqView &seq_view, int query_from,
@@ -65,6 +69,7 @@ class HashMapper {
  private:
   TMapper index_;
   SeqPackage refseq_;
+  std::vector<uint8_t> outward_ends_;
 
   int32_t seed_kmer_size_{31};
   int32_t min_mapped_len_{50};

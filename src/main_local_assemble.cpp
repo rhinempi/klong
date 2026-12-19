@@ -47,6 +47,8 @@ LocalAsmOption ParseLocalAsmOptions(int argc, char *argv[]) {
   desc.AddOption("sparsity", "", opt.sparsity, "sparsity of hash mapper");
   desc.AddOption("similarity", "", opt.similarity,
                  "alignment similarity threshold");
+  desc.AddOption("extend_ends", "", opt.extend_ends,
+                 "output only outward extensions of the contig ends");
   desc.AddOption("num_threads", "t", opt.num_threads, "");
   desc.AddOption("output_file", "o", opt.output_file, "");
 

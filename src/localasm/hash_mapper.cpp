@@ -3,6 +3,7 @@
 //
 
 #include "hash_mapper.h"
+#include <cstring>
 #include "sequence/io/contig/contig_reader.h"
 #include "utils/utils.h"
 
@@ -54,7 +55,7 @@ inline int Mismatch(uint32_t x, uint32_t y) {
 }  // namespace
 
 void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
-                              int32_t seed_kmer_size, int32_t sparsity) {
+                              int32_t seed_kmer_size, int32_t sparsity, bool extend_ends) {
   seed_kmer_size_ = seed_kmer_size;
   ContigReader reader(contig_file);
   reader.SetMinLen(min_len)->SetDiscardFlag(contig_flag::kLoop);
@@ -62,8 +63,20 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
   refseq_.Clear();
   refseq_.ReserveSequences(sizes.first);
   refseq_.ReserveBases(sizes.second);
-  bool contig_reverse = false;
-  reader.ReadAll(&refseq_, contig_reverse);
+  if (extend_ends) {
+    while (auto record = reader.ReadNext()) {
+      if (record->seq.l < static_cast<size_t>(min_len)) continue;
+      auto ends = 3;
+      const auto name = record->name.s;
+      const auto length = record->name.l;
+      if (length >= 10 && std::memcmp(name + length - 10, "|cut_start", 10) == 0) ends = 1;
+      if (length >= 8 && std::memcmp(name + length - 8, "|cut_end", 8) == 0) ends = 2;
+      outward_ends_.push_back(ends);
+      refseq_.AppendStringSequence(record->seq.s, record->seq.l);
+    }
+  } else {
+    reader.ReadAll(&refseq_, false);
+  }
 
   const size_t sz = refseq_.seq_count();
   size_t n_kmers = 0;

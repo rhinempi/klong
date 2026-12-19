@@ -35,6 +35,7 @@ extern "C" int main_flash(int argc, char **argv);
 int main_lighter(int argc, char **argv);
 extern "C" int main_minimap2(int argc, char **argv);
 int main_contig_end_consensus(int argc, char **argv);
+int main_contig_end_mapper(int argc, char **argv);
 int main_reference_sort(int argc, char **argv);
 
 int main_pack_unitig_edges(int argc, char **argv);
@@ -60,6 +61,7 @@ void show_help(const char *program_name) {
       "       lighter        correct short-read sequencing errors\n"
       "       minimap2       align reads with bundled Minimap2\n"
       "       endconsensus   extend contig ends from SAM overhang consensus\n"
+      "       endmap         map strict ungapped read overlaps to contig ends\n"
       "       refsort        group SAM alignments by reference in header order\n"
       "       count          kmer counting\n"
       "       pack-unitig-edges   pack weighted unitigs for reduction\n"
@@ -101,6 +103,8 @@ int klong_core_main(int argc, char **argv) {
     return main_minimap2(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "endconsensus") == 0) {
     return main_contig_end_consensus(argc - 1, argv + 1);
+  } else if (strcmp(argv[1], "endmap") == 0) {
+    return main_contig_end_mapper(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "refsort") == 0) {
     return main_reference_sort(argc - 1, argv + 1);
   } else if (strcmp(argv[1], "count") == 0) {

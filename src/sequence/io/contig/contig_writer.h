@@ -35,9 +35,10 @@ class ContigWriter {
 
   void WriteLocalContig(const std::string &ascii_contig,
                         int64_t origin_contig_id, int strand,
-                        int64_t contig_id) {
-    pfprintf(file_, ">lc_{}_strand_{}_id_{} flag=0 multi=1\n{s}\n",
-             origin_contig_id, strand, contig_id, ascii_contig.c_str());
+                        int64_t contig_id, bool outward_only = false) {
+    const char *end = outward_only ? (strand == 0 ? "|cut_start" : "|cut_end") : "";
+    pfprintf(file_, ">lc_{}_strand_{}_id_{}{s} flag=0 multi=1\n{s}\n",
+             origin_contig_id, strand, contig_id, end, ascii_contig.c_str());
     n_contigs_.fetch_add(1, std::memory_order_relaxed);
     n_bases_.fetch_add(ascii_contig.length(), std::memory_order_relaxed);
   }

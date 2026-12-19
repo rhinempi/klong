@@ -587,6 +587,27 @@ void write_outward_consensus(const std::string &source, const std::string &outpu
   out.finish();
 }
 
+void write_local_extension_ends(const std::string &source, const std::string &output, size_t end_length) {
+  FastaOutput out(output);
+  read_fasta(source, [&](const std::string &header, const std::string &seq) {
+    const auto flag = field(header, "flag=");
+    if (!flag.empty() && (std::stoul(flag) & contig_flag::kLoop)) return;
+    if (seq.size() <= 2 * end_length) {
+      out.write(header, seq);
+      return;
+    }
+    const auto name = header.substr(0, header.find_first_of(" \t"));
+    const auto meta = " flag=0 multi=" + field(header, "multi=") + " len=" + std::to_string(end_length);
+    if (ends_with(name, "|cut_start")) out.write(name + meta, seq.substr(0, end_length));
+    else if (ends_with(name, "|cut_end")) out.write(name + meta, seq.substr(seq.size() - end_length));
+    else {
+      out.write(name + "|cut_start" + meta, seq.substr(0, end_length));
+      out.write(name + "|cut_end" + meta, seq.substr(seq.size() - end_length));
+    }
+  });
+  out.finish();
+}
+
 size_t write_flanking_cut_out(const std::string &source, const std::string &backbone,
                              const std::string &archive, size_t end_length) {
   FastaOutput graph(backbone), saved(archive);

@@ -29,6 +29,7 @@ extern "C" const unsigned char klong_ggcat_begin[], klong_ggcat_end[];
 namespace native {
 namespace {
 using Args = std::vector<std::string>;
+constexpr char kEndmapVersion[] = "endmap-v2";
 template <typename T> std::string number(T value) { std::ostringstream out; out << value; return out.str(); }
 std::vector<std::string> split(const std::string &value, char separator = ',') {
   std::vector<std::string> result; std::stringstream stream(value); std::string item;
@@ -90,7 +91,12 @@ struct Options {
   bool legacy_k_list = false;
   bool initial_k_list_set = false, flanking_k_list_set = false;
   bool flanking_consensus_only = true;
-  bool samtools_consensus = false;
+  bool local_extension = true;
+  bool extension_sdbg = true;
+  bool extension_consensus = true;
+  std::string extension_consensus_mapper = "endmap";
+  bool endmap_flanking_consensus = true;
+  bool samtools_consensus = true;
   bool lighter = false;
   int lighter_k = 17;
   uint64_t lighter_genome_bases = 5000000;
@@ -121,6 +127,11 @@ struct Options {
 };
 Json saved_options(const Options &options) {
   Json saved = options;
+  saved["local_extension"] = options.local_extension;
+  saved["extension_sdbg"] = options.extension_sdbg;
+  saved["extension_consensus"] = options.extension_consensus;
+  saved["extension_consensus_mapper"] = options.extension_consensus_mapper;
+  saved["endmap_flanking_consensus"] = options.endmap_flanking_consensus;
   saved["samtools_consensus"] = options.samtools_consensus;
   saved["lighter_alpha"] = options.lighter_alpha;
   saved["lighter_auto_genome"] = options.lighter_auto_genome;
@@ -163,19 +174,25 @@ FLASH:
   --flash-max-mismatch-density X  Mismatch density [0.25]
   --flash-phred-offset N       Quality offset, 33 or 64 [33]
 
-Minimap2 consensus:
-  --no-debug-first-flanking-consensus  Skip first-round Minimap2 consensus (enabled by default)
-  --no-local                   Disable Minimap2 consensus and read-based local assembly
+Contig-end extension:
+  --local-extension            Extend contig ends with local assembly, then assemble an SdBG [default]
+  --extension-consensus        Add sorted BAM consensus to extension SdBGs [default with FLASH]
+  --no-extension-consensus     Use local assembly and SdBG without extension consensus
+  --extension-consensus-mapper endmap|minimap2  Mapper for extension consensus [endmap]
+  --endmap-flanking-consensus   Carry consensus from flanking assemblies below k100 forward [default with Endmap extension]
+  --no-endmap-flanking-consensus  Limit Endmap consensus inputs to the extension phase
+  --no-debug-first-flanking-consensus  Skip first-round mapping when using Minimap2 consensus
+  --no-local                   Disable read-based consensus and local assembly
 
 Assembly:
   --initial-k N                Set the initial assembly k-mer size (odd, 15-255)
   --initial-end-anchors        Use end anchors during multi-k initial assembly [off by default]
   --extension-k-list LIST      Set the k-mer list for separate cut-out rounds
   --flanking-k-list LIST       Override the flanking k-mer list
-  --flanking-consensus-only    Skip iterative edges in extension and flanking through k100 [default]
-  --flanking-read-edges        Also include iterative edges in extension and flanking through k100
-  --samtools-consensus        Compress outward mappings to BAM and sort for streaming consensus (samtools on PATH)
-  --no-samtools-consensus     Use the SAM consensus workflow [default]
+  --flanking-consensus-only    Skip iterative read edges through flanking k100 [default]
+  --flanking-read-edges        Include iterative edges in lower-k flanking and Minimap2 extension
+  --samtools-consensus        Use Minimap2 with sorted BAM consensus (samtools on PATH)
+  --no-samtools-consensus     Use Minimap2 with unsorted SAM consensus
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
   --flanking-stitched-anchors  Opt into the older stitched-anchor workflow
   --anchor-graph-report        Report exact paths in the cleaned SdBG without changing restoration
@@ -220,7 +237,12 @@ Resources and output:
 Use --initial-k to override the preset's initial assembly k. Extension and
 flanking follow their own lists with adjacent steps of at most 40.
 Phase-specific options override the shared list for that phase.
-Flanking rounds above k100 use local assembly and iterative edges.
+Each extension round builds an SdBG from the cut-out ends and local extensions.
+With paired-read FLASH exports, endmap and samtools supply additional consensus
+extensions by default. This workflow requires samtools on PATH.
+Flanking assembles the pooled contigs and uses read-local assembly between
+SdBG rounds. Flanking rounds above
+k100 also use iterative read edges.
 The final executable contains the assembly core, Lighter, FLASH, Minimap2,
 and optional pigz; gzip fallback uses zlib.
 Native checkpoints are separate from legacy Python checkpoints. Use a fresh
@@ -342,8 +364,19 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     }
     else if (key == "--no-local") opt.no_local = true;
     else if (key == "--flanking-consensus-only") opt.flanking_consensus_only = true;
-    else if (key == "--samtools-consensus") opt.samtools_consensus = true;
-    else if (key == "--no-samtools-consensus") opt.samtools_consensus = false;
+    else if (key == "--local-extension") opt.local_extension = opt.extension_sdbg = true;
+    else if (key == "--extension-consensus") {
+      opt.local_extension = opt.extension_sdbg = true;
+      opt.extension_consensus = opt.samtools_consensus = true;
+    }
+    else if (key == "--no-extension-consensus") opt.extension_consensus = false;
+    else if (key == "--extension-consensus-mapper") opt.extension_consensus_mapper = value();
+    else if (key == "--endmap-flanking-consensus") opt.endmap_flanking_consensus = true;
+    else if (key == "--no-endmap-flanking-consensus") opt.endmap_flanking_consensus = false;
+    else if (key == "--samtools-consensus" || key == "--no-samtools-consensus") {
+      opt.local_extension = opt.extension_consensus = false;
+      opt.samtools_consensus = key == "--samtools-consensus";
+    }
     else if (key == "--flanking-read-edges") opt.flanking_consensus_only = false;
     else if (key == "--no-debug-first-flanking-consensus") opt.no_debug_first_flanking_consensus = true;
     else if (key == "--flanking-end-anchors") opt.flanking_end_anchors = true;
@@ -413,17 +446,25 @@ class Driver {
     return target_phase == Phase::Flanking && k == opt.flanking_k_list.front();
   }
   bool use_consensus(Phase target_phase, int k) const {
-    if (opt.no_local) return false;
+    if (opt.no_local || opt.local_extension) return false;
     if (first_flanking_round(target_phase, k)) return !opt.no_debug_first_flanking_consensus;
     return !local_assembly_round(target_phase, k);
   }
   bool use_local_assembly(Phase target_phase, int k) const {
+    if (opt.local_extension)
+      return !opt.no_local && target_phase == Phase::Flanking && !first_flanking_round(target_phase, k);
     return !opt.no_local && local_assembly_round(target_phase, k) && !use_consensus(target_phase, k);
   }
   bool use_local_input(Phase target_phase, int k) const {
     return use_consensus(target_phase, k) || use_local_assembly(target_phase, k);
   }
+  bool use_endmap_flanking_consensus() const {
+    return opt.endmap_flanking_consensus && !opt.no_local && opt.local_extension && opt.extension_sdbg &&
+        opt.extension_consensus && opt.extension_consensus_mapper == "endmap" &&
+        !opt.extension_k_list.empty() && opt.merge_pairs && (!opt.pe1.empty() || !opt.pe12.empty());
+  }
   bool use_iterative_edges(Phase target_phase, int from, int to, bool seeding = false) {
+    if (seeding && opt.local_extension && !opt.no_local) return false;
     const bool high_k = local_assembly_round(target_phase, to);
     if (!seeding) return high_k || !opt.flanking_consensus_only;
     if (!high_k) return false;
@@ -434,6 +475,7 @@ class Driver {
   }
   std::string graph_checkpoint(std::string name, Phase target_phase, int k) const {
     if (first_flanking_round(target_phase, k) && use_consensus(target_phase, k)) name += "-with-first-round-consensus";
+    else if (opt.local_extension && use_local_assembly(target_phase, k)) name += "-with-local-assembly";
     else if (local_assembly_round(target_phase, k)) name += "-local-assembly-and-iterative";
     else if (first_flanking_round(target_phase, k)) name += "-without-consensus";
     return name;
@@ -502,6 +544,25 @@ class Driver {
     log(message);
     log("command samtools " + Json(arguments).dump(), false);
     run("samtools", arguments, [&](const std::string &line) { log(line); });
+  }
+  void check_samtools() const {
+    if (!opt.samtools_consensus || !opt.merge_pairs || opt.no_local ||
+        (opt.pe1.empty() && opt.pe12.empty())) return;
+    const bool initial_seed = !opt.initial_k_list.empty();
+    const bool extension_consensus = (!opt.local_extension || opt.extension_consensus) &&
+        opt.extension_k_list.size() > (initial_seed ? 0u : 1u);
+    const auto first_flanking_transition = opt.flanking_k_list.begin() +
+        (initial_seed || !opt.extension_k_list.empty() ? 0 : 1);
+    const bool flanking_consensus = std::any_of(first_flanking_transition, opt.flanking_k_list.end(),
+        [&](int k) { return use_consensus(Phase::Flanking, k); });
+    if (!extension_consensus && !flanking_consensus) return;
+    try {
+      run("samtools", {"--version"}, [](const std::string &line) { std::cerr << line << '\n'; }, "/dev/null");
+    } catch (const Error &error) {
+      const auto fallback = opt.extension_consensus ? "Use --no-extension-consensus to disable it. " :
+          "Use --no-samtools-consensus to use unsorted SAM consensus. ";
+      throw Error("BAM consensus requires a working samtools on PATH. " + std::string(fallback) + error.what());
+    }
   }
   void checkpoint(const std::string &name, const Args &outputs, const std::function<void()> &action,
                   const std::function<bool()> &recover = {}) {
@@ -614,6 +675,8 @@ class Driver {
     if (opt.anchor_min_identity && (!opt.flanking_stitched_anchors || opt.anchor_graph_thread || opt.anchor_max_mismatches >= 0))
       throw Error("--anchor-min-identity requires raw --flanking-stitched-anchors without --anchor-max-mismatches");
     if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
+    if (opt.extension_consensus_mapper != "minimap2" && opt.extension_consensus_mapper != "endmap")
+      throw Error("--extension-consensus-mapper must be minimap2 or endmap");
     if (opt.count_backend != "ggcat" && opt.count_backend != "legacy")
       throw Error("--count-backend must be ggcat or legacy");
     if (opt.min_count == 1 && opt.count_backend == "legacy") opt.kmin_1pass = true;
@@ -686,11 +749,13 @@ class Driver {
          (anchor_options || initial_anchor_length(previous) != initial_anchor_length(opt))))
       return Rebuild::Assembly;
     if (changed({"extension_k_list"}) ||
-        (extension && changed({"flanking_consensus_only", "no_local", "samtools_consensus"})))
+        (extension && changed({"flanking_consensus_only", "no_local", "local_extension",
+                                "extension_sdbg", "extension_consensus", "samtools_consensus"})) ||
+        (extension && opt.extension_consensus && changed({"extension_consensus_mapper"})))
       return Rebuild::Extension;
     if (flanking_schedule || anchor_options ||
         changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local",
-                 "samtools_consensus"}) ||
+                 "local_extension", "samtools_consensus", "endmap_flanking_consensus"}) ||
         ((extension || initial) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
       return extension || initial ? Rebuild::Flanking : Rebuild::Assembly;
     return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
@@ -738,6 +803,11 @@ class Driver {
           saved_run[field.first] = saved_run.at(field.second);
       previous = saved_run.get<Options>();
       previous.count_backend = saved_run.value("count_backend", std::string("legacy"));
+      previous.local_extension = saved_run.value("local_extension", false);
+      previous.extension_sdbg = saved_run.value("extension_sdbg", !previous.local_extension);
+      previous.extension_consensus = saved_run.value("extension_consensus", false);
+      previous.extension_consensus_mapper = saved_run.value("extension_consensus_mapper", std::string("minimap2"));
+      previous.endmap_flanking_consensus = saved_run.value("endmap_flanking_consensus", false);
       previous.samtools_consensus = saved_run.value("samtools_consensus", false);
       const auto coverage = saved_run.value("lighter_coverage", 0.0);
       previous.lighter_alpha = saved_run.value("lighter_alpha", coverage ? 7.0 / coverage : 0.0);
@@ -774,8 +844,6 @@ class Driver {
       else { mkdirs(opt.temp_dir); opt.temp_dir = temporary_directory(opt.temp_dir + "/klong_tmp_"); }
     }
     validate();
-    if (opt.samtools_consensus)
-      run("samtools", {"--version"}, [](const std::string &line) { std::cerr << line << '\n'; }, "/dev/null");
     if (opt.test_mode) opt.merge_pairs = false;  // The bundled test libraries are FASTA.
     // On resume, keep the test inputs recorded by the original executable.
     if (opt.test_mode && !opt.continue_mode) {
@@ -802,6 +870,21 @@ class Driver {
         if (before.at(it.key()) != it.value()) changes.push_back(it.key());
     }
     auto rebuild = opt.continue_mode ? resume_rebuild(previous, changes) : Rebuild::None;
+    // Older runs passed initial Endmap extensions directly into the pooled flanking graph.
+    for (auto it = completed.cbegin(); it != completed.cend(); ++it) {
+      const auto &key = it.key();
+      if (key.find("flanking/cut-out-graph-k") == 0 && key.find("-with-endmap-consensus") != std::string::npos &&
+          it.value() == true) {
+        rebuild = std::max(rebuild, Rebuild::Flanking);
+        break;
+      }
+    }
+    if (opt.extension_consensus && opt.extension_consensus_mapper == "endmap") {
+      saved["extension_endmap_version"] = kEndmapVersion;
+      if (opt.continue_mode && !opt.no_local && !opt.extension_k_list.empty() &&
+          saved_run.value("extension_endmap_version", std::string()) != kEndmapVersion)
+        rebuild = std::max(rebuild, Rebuild::Extension);
+    }
     const bool removing_legacy_mercy = opt.continue_mode && !saved_run.value("no_mercy", true);
     if (removing_legacy_mercy) {
       // Shared schedules could add mercy edges to the initial graph in either build mode.
@@ -822,6 +905,9 @@ class Driver {
       }
       rebuild = std::max(rebuild, rebuild_first_graph ? Rebuild::FirstGraph : Rebuild::Flanking);
     }
+    if (!opt.continue_mode || rebuild != Rebuild::None ||
+        !exists(opt.out_dir + "/done") || !exists(final_path()))
+      check_samtools();
     if (!opt.continue_mode) remove_file(checkpoints());
     mkdirs(opt.temp_dir); mkdirs(contig_dir()); mkdirs(opt.out_dir + "/tmp");
     logfile.open(opt.out_dir + "/" + (opt.out_prefix.empty() ? "log" : opt.out_prefix + ".log"), std::ios::app);
@@ -1488,7 +1574,7 @@ class Driver {
     log("Contig ends from k = " + number(k) + ": " + number(whole) + " whole, " + number(divided) + " split");
   }
   void consensus_local(int k, int to, const std::string &source, const std::string &reference,
-                       const std::string &output, const std::string &stage = "") {
+                       const std::string &output, const std::string &stage = "", bool endmap = false) {
     checkpoint(stage + "consensus-local-read-support-primary-580-all-flash-v10-k" + number(k) + "-k" + number(to),
                {output, output + ".info"}, [&]() {
       log("Consensus local contigs for k = " + number(k) + " -> " + number(to));
@@ -1503,8 +1589,10 @@ class Driver {
       std::string mapping = parent(reference) + "/flank_mapping"; mkdirs(mapping);
       Args params{"-x", "sr", "-a", "-Y", "--secondary=no", "--frag=no", "--sam-outward-only",
                   "-t", number(opt.num_cpu_threads), "-I", "55G"};
+      if (endmap) params = {"-t", number(opt.num_cpu_threads)};
       Json configuration{{"version", MM_VERSION}, {"parameters", params}, {"reference", signature(reference)},
                          {"reference_order", "sequence-end-header-v1"}};
+      if (endmap) configuration["version"] = kEndmapVersion;
       configuration["queries"] = Json::array();
       for (const auto &query : queries) configuration["queries"].push_back(signature(query));
       const auto raw = mapping + (opt.samtools_consensus ? "/reads.bam" : "/reads.sam");
@@ -1521,10 +1609,10 @@ class Driver {
       }
       if (!cached) {
         remove_file(mapping_manifest);
-        Args args{"minimap2"}; args.insert(args.end(), params.begin(), params.end());
+        Args args{endmap ? "endmap" : "minimap2"}; args.insert(args.end(), params.begin(), params.end());
         const auto sam = opt.samtools_consensus ? mapping + "/reads.sam.tmp" : raw + ".tmp";
         const auto targets = mapping + "/mapped-targets.tmp";
-        if (opt.samtools_consensus) args.insert(args.end(), {"--sam-outward-targets", targets});
+        if (opt.samtools_consensus) args.insert(args.end(), {endmap ? "--targets" : "--sam-outward-targets", targets});
         args.insert(args.end(), {"-o", sam, reference});
         args.insert(args.end(), queries.begin(), queries.end());
         try {
@@ -1592,15 +1680,20 @@ class Driver {
       replace(output + ".tmp", output); replace(output + ".info.tmp", output + ".info");
     });
   }
-  void assemble_local(int from, int to, const std::string &source, const std::string &output) {
-    checkpoint("read-local-assembly-k" + number(from) + "-to-k" + number(to), {output, output + ".info"}, [&]() {
+  void assemble_local(int from, int to, const std::string &source, const std::string &output,
+                      bool extend_ends = false) {
+    const std::string stage = extend_ends ? "extend-contig-ends-k" : "read-local-assembly-k";
+    checkpoint(stage + number(from) + "-to-k" + number(to), {output, output + ".info"}, [&]() {
       const auto tmp = output + ".tmp";
       remove_file(tmp);
       remove_file(tmp + ".info");
       try {
-        core({"local", "-c", source, "-l", lib(), "-t", number(opt.num_cpu_threads),
-              "-o", tmp, "--kmax", number(to)},
-             "Local assembly for flanking k = " + number(to) + " from k = " + number(from));
+        Args args{"local", "-c", source, "-l", lib(), "-t", number(opt.num_cpu_threads),
+                  "-o", tmp, "--kmax", number(to)};
+        if (extend_ends)
+          args.insert(args.end(), {"--extend_ends", "--kmin", number(to), "--min_contig_len", "75"});
+        core(args, std::string(extend_ends ? "Local assembly for extension k = " : "Local assembly for flanking k = ") +
+             number(to) + " from k = " + number(from));
         replace(tmp, output);
         replace(tmp + ".info", output + ".info");
       } catch (...) { remove_file(tmp); remove_file(tmp + ".info"); throw; }
@@ -1610,6 +1703,23 @@ class Driver {
                      const std::string &reference, const std::string &output, const std::string &stage = "") {
     if (use_local_assembly(target_phase, to)) assemble_local(from, to, source, output);
     else consensus_local(from, to, source, reference, output, stage);
+  }
+  void extend_contig_ends(int from, int to, const std::string &input, const std::string &output) {
+    const auto reference = ends(to);
+    checkpoint("local-extension-ends-k" + number(to), {reference, reference + ".info"}, [&]() {
+      mkdirs(parent(reference));
+      write_local_extension_ends(input, reference, kFlankingAnchorEndLength);
+    });
+    assemble_local(from, to, reference, output, true);
+  }
+  std::string cut_out_consensus(int from, int to, const std::string &source,
+                                const std::string &stage, bool endmap) {
+    const auto directory = parent(ends(to)) + "/" + stage + "-consensus";
+    mkdirs(directory);
+    const auto output = directory + "/extensions.fa";
+    consensus_local(from, to, source, directory + "/k" + number(from) + ".contig_ends.fa",
+                    output, stage + "-", endmap);
+    return output;
   }
   void seed(int source_k, const std::string &source) {
     int k = opt.flanking_k_list.front(); std::string output = graph(k);
@@ -1650,9 +1760,11 @@ class Driver {
                           Args &earlier_assemblies, CutOutStage stage) {
     const bool follow_pool = stage == CutOutStage::Whole;
     const bool with_local = use_local_input(assembly_phase, to);
+    const bool local_ends = assembly_phase == Phase::Extension && opt.local_extension &&
+                            opt.extension_sdbg && !opt.no_local;
     const std::string output = graph(to), original = source + ".contigs.fa";
     const std::string transition = "k" + number(from) + "-to-k" + number(to);
-    std::string backbone, local_input;
+    std::string backbone, local_input, consensus_input;
     if (stage == CutOutStage::Pool) {
       const auto combined = contig(to) + ".last-assembly";
       backbone = combined + ".contigs.fa";
@@ -1672,7 +1784,12 @@ class Driver {
         prepare_local(assembly_phase, from, to, backbone, ends(to), local_input, "cut-out-last-");
       }
     } else {
-      if (with_local) {
+      if (local_ends) {
+        local_input = source + ".local.fa";
+        extend_contig_ends(from, to, original, local_input);
+        if (opt.extension_consensus)
+          consensus_input = cut_out_consensus(from, to, original, "extension", opt.extension_consensus_mapper == "endmap");
+      } else if (with_local) {
         local_input = source + ".local.fa";
         const auto k = "k" + number(from);
         const auto reference = seeding && assembly_phase == Phase::Extension ?
@@ -1689,10 +1806,16 @@ class Driver {
       earlier_assemblies.push_back(original);
     }
 
+    if (follow_pool && from < 100 && use_endmap_flanking_consensus())
+      consensus_input = cut_out_consensus(from, to, original, "flanking", true);
+
     const bool with_iterative_edges = use_iterative_edges(assembly_phase, from, to, seeding);
     if (with_iterative_edges)
       iterate(from, to, backbone, "", follow_pool ? "iterate-cut-out-last-k" : "iterate-cut-out-k");
-    const auto key = (follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
+    auto key = (local_ends ? (!consensus_input.empty() ? "cut-out-local-and-consensus-extension-graph-" :
+                                                       "cut-out-local-extension-graph-") :
+                            follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
+    if (!local_ends && !consensus_input.empty()) key += "-with-endmap-consensus";
     checkpoint(graph_checkpoint(key, assembly_phase, to), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"};
       auto common = graph_options(to, output, from);
@@ -1700,6 +1823,7 @@ class Driver {
       if (with_iterative_edges) args.insert(args.end(), {"--input_prefix", output});
       args.insert(args.end(), {"--contig", backbone});
       if (!local_input.empty()) args.insert(args.end(), {"--local_contig", local_input});
+      if (!consensus_input.empty()) args.insert(args.end(), {"--addi_contig", consensus_input});
       core(args, "Build cut-out " + std::string(assembly_phase == Phase::Extension ? "extension" : "flanking") +
                  " graph for k = " + number(to));
     });
@@ -1713,24 +1837,33 @@ class Driver {
   }
   int run_extension_and_flanking(int current, bool initial_seed) {
     Args earlier_assemblies;
-    const auto initial_source = initial_seed ? contig(current) : "";
+    auto source = contig(current);
+    auto extension_input = source + ".contigs.fa";
+    const bool local_only = opt.local_extension && !opt.extension_sdbg && !opt.no_local;
     assembly_phase = Phase::Extension;
-    if (initial_seed) {
-      const int first = opt.extension_k_list.front();
-      log("Start cut-out extension at k = " + number(first) + " from initial assembly k = " + number(current));
-      cut_out_transition(current, first, initial_source, true, earlier_assemblies, CutOutStage::Ends);
-      current = first;
-    }
-    for (int next : opt.extension_k_list) if (next > current) {
-      cut_out_transition(current, next, contig(current), false, earlier_assemblies, CutOutStage::Ends);
+    for (int next : opt.extension_k_list) {
+      const bool seeding = initial_seed && next == opt.extension_k_list.front();
+      if (!seeding && next <= current) continue;
+      if (seeding)
+        log("Start cut-out extension at k = " + number(next) + " from initial assembly k = " + number(current));
+      if (local_only) {
+        earlier_assemblies.push_back(source + ".contigs.fa");
+        const auto output = contig(next) + ".contigs.fa";
+        mkdirs(contig_dir());
+        extend_contig_ends(current, next, extension_input, output);
+        if (size(output)) extension_input = output;
+        else log("No outward extensions at k = " + number(next) + ". Reuse the previous ends for the next round");
+      } else {
+        cut_out_transition(current, next, source, seeding, earlier_assemblies, CutOutStage::Ends);
+      }
       current = next;
+      source = contig(current);
     }
 
-    const auto extension_source = contig(current);
     start_flanking();
     const int first = opt.flanking_k_list.front();
     log("Start pooled flanking at k = " + number(first) + " from extension k = " + number(current));
-    cut_out_transition(current, first, extension_source, true, earlier_assemblies, CutOutStage::Pool);
+    cut_out_transition(current, first, source, true, earlier_assemblies, CutOutStage::Pool);
     current = first;
     for (int next : opt.flanking_k_list) if (next > current) {
       cut_out_transition(current, next, contig(current), false, earlier_assemblies, CutOutStage::Whole);
@@ -1857,7 +1990,8 @@ class Driver {
           name.find_first_not_of("0123456789", 1) == std::string::npos && directory(entry);
       if (k_directory) {
         for (const auto &child : entries(entry)) {
-          bool retain = ends_with(child, ".contig_ends.fa") || ends_with(child, ".contig_ends.extended.fa") ||
+          bool retain = ends_with(child, ".contig_ends.fa") || ends_with(child, ".contig_ends.fa.info") ||
+              ends_with(child, ".contig_ends.extended.fa") ||
               ends_with(child, ".contig_ends.extended.fa.info") ||
               (opt.merge_pairs && (child == "flank_mapping" || child == "seed"));
           if (!retain) remove_tree(entry + "/" + child);
@@ -1883,13 +2017,24 @@ class Driver {
     if (!opt.extension_k_list.empty()) log("Extension k list: " + Json(opt.extension_k_list).dump());
     log("Flanking k list: " + Json(opt.flanking_k_list).dump());
     const int first_flanking_k = opt.flanking_k_list.front();
-    if (use_consensus(Phase::Flanking, first_flanking_k) &&
+    if (opt.local_extension && !opt.no_local)
+      log("Use read-local assembly for contig-end extension and between flanking graphs");
+    else if (use_consensus(Phase::Flanking, first_flanking_k) &&
         (!opt.initial_k_list.empty() || !opt.extension_k_list.empty()))
       log("Enable Minimap2 consensus for first flanking k = " + number(first_flanking_k));
     else if (!local_assembly_round(Phase::Flanking, first_flanking_k))
       log("Skip alignment and consensus for flanking k = " + number(first_flanking_k));
-    if (opt.flanking_consensus_only)
-      log("Consensus-only mode for extension and flanking through k = 100: no iterative read-derived edges");
+    if (opt.extension_consensus && !opt.no_local && !opt.extension_k_list.empty())
+      log("Add " + std::string(opt.extension_consensus_mapper == "endmap" ? "endmap" : "Minimap2") +
+          " with sorted BAM consensus to extension graphs");
+    if (use_endmap_flanking_consensus())
+      log("Add Endmap consensus after flanking assemblies below k100");
+    if (opt.flanking_consensus_only) {
+      if (opt.local_extension)
+        log("Skip iterative read edges through flanking k = 100");
+      else
+        log("Consensus-only mode for extension and flanking through k = 100: no iterative read-derived edges");
+    }
     try {
       const auto &initial = opt.initial_k_list;
       const bool separate_extension = !opt.extension_k_list.empty();
