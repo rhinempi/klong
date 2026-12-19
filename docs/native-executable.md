@@ -9,11 +9,11 @@ its linked tools. The historical Python launcher and packager were retired.
 
 ## Dependencies
 
-Build dependencies are a C/C++11 compiler, CMake 3.5+, OpenMP, zlib development
+Build dependencies are a C/C++11 compiler, CMake 3.5+, GNU Make, OpenMP, zlib development
 headers, bzip2 development headers, Rust/Cargo 1.94 or newer, and `patch`. Install Rust with Cargo alongside the system packages.
 
 ```sh
-sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev samtools
+sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev
 mkdir -p build
 cd build
 cmake .. -DCMAKE_BUILD_TYPE=Release
@@ -26,24 +26,33 @@ Normal builds are dynamically linked against standard C/C++ runtime, OpenMP,
 zlib, and bzip2 libraries. `STATIC_BUILD=ON` retains the static-link option for
 the C++ executable where static dependency libraries are available.
 The default extension workflow combines streaming local assembly with Endmap
-and reference-sorted BAM consensus. It uses `samtools` on PATH and maps the
-merged and unmerged FLASH exports from paired libraries. Flanking carries
-forward Endmap consensus from flanking assemblies below k100.
+and consensus. Endmap maps the merged and unmerged FLASH exports from paired
+libraries and pipes SAM through `refsort` into consensus. Flanking carries
+forward Endmap consensus from flanking assemblies below k100. Use
+`--endmap-consensus-input bam` to save a BAM checkpoint with bundled SAMtools
+before decoding it through `refsort`. `--keep-tmp-files` keeps the checkpoint
+after assembly completes.
 `--no-endmap-flanking-consensus` limits these inputs to
 extension. `--no-extension-consensus` selects streaming local assembly and
-SdBG during extension. On continuation, changing the extension consensus mode
-or mapper invalidates the extension and flanking checkpoints.
+SdBG during extension. Changing the extension consensus input mode or mapper
+on `--continue` rebuilds the extension and flanking stages and reuses the initial assembly.
 
-Select `--extension-consensus-mapper minimap2` to use Minimap2 with the same
-extension-only sorted BAM consensus path. On a continued run, use
-`--extension-consensus --extension-consensus-mapper endmap --endmap-flanking-consensus`
+Select `--extension-consensus-mapper minimap2` to use Minimap2 with
+extension-only coordinate-sorted BAM consensus. On a continued run, use
+`--extension-consensus --extension-consensus-mapper endmap --endmap-flanking-consensus --endmap-consensus-input stream`
 to enable the current default workflow explicitly. See
 [strict contig-end mapping](contig-end-consensus.md#strict-contig-end-mapping)
 for the overlap rules and standalone command.
 
-`--samtools-consensus` selects the older Minimap2 and reference-sorted BAM
-consensus, which uses `samtools` on PATH. `--no-samtools-consensus` selects Minimap2
+`--samtools-consensus` selects Minimap2 and reference-sorted BAM
+consensus. `--no-samtools-consensus` selects Minimap2
 and unsorted SAM. Continuation uses the saved workflow unless you override it.
+
+SAMtools and HTSlib are statically linked from the vendored release in
+`src/vendor/samtools`. The bundled build is configured for local SAM/BAM
+processing with zlib. Run `klong samtools --version` to check its version
+and compiled features.
+With `-DBUNDLED_SAMTOOLS=OFF`, BAM consensus uses an installed `samtools` on `PATH`.
 
 The patched GGCAT helper is embedded in the installed executable and unpacked
 to an owned runtime directory when initial counting needs it. The pinned
@@ -176,7 +185,8 @@ consensus extensions generated from the same source assembly using the FLASH
 read exports. Extension consensus is enabled by default. The resulting
 contigs seed the next extension round. The first flanking graph uses the
 pooled `.contigs.fa` files from the initial and extension SdBG assemblies.
-The extension assemblies already reflect their local and consensus inputs.
+With Endmap flanking consensus enabled, it also receives the saved Endmap
+extensions from the initial assembly that seeded the first extension round.
 Between flanking SdBG rounds, Klong runs streaming
 local assembly. Flanking targets above k100 also receive iterative read edges.
 Final contigs are filtered and merged in C++ without shell pipelines.
@@ -261,6 +271,8 @@ of at least 75 nt. Contigs without an extension stay available in the
 initial assembly and earlier extension assemblies. Local candidates are written
 separately to `kN.local.fa`. The first flanking k pools the initial and extension
 SdBG assemblies, including contigs shorter than the first flanking k.
+It also receives the saved initial Endmap extensions when Endmap flanking
+consensus is enabled.
 Each subsequent flanking k uses the preceding flanking assembly in full.
 The k lists can overlap
 or restart at a smaller k; extension has separate `intermediate_contigs/extension/` and

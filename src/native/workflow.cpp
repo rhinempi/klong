@@ -95,6 +95,7 @@ struct Options {
   bool extension_sdbg = true;
   bool extension_consensus = true;
   std::string extension_consensus_mapper = "endmap";
+  std::string endmap_consensus_input = "stream";
   bool endmap_flanking_consensus = true;
   bool samtools_consensus = true;
   bool lighter = false;
@@ -131,6 +132,7 @@ Json saved_options(const Options &options) {
   saved["extension_sdbg"] = options.extension_sdbg;
   saved["extension_consensus"] = options.extension_consensus;
   saved["extension_consensus_mapper"] = options.extension_consensus_mapper;
+  saved["endmap_consensus_input"] = options.endmap_consensus_input;
   saved["endmap_flanking_consensus"] = options.endmap_flanking_consensus;
   saved["samtools_consensus"] = options.samtools_consensus;
   saved["lighter_alpha"] = options.lighter_alpha;
@@ -176,10 +178,12 @@ FLASH:
 
 Contig-end extension:
   --local-extension            Extend contig ends with local assembly, then assemble an SdBG [default]
-  --extension-consensus        Add sorted BAM consensus to extension SdBGs [default with FLASH]
+  --extension-consensus        Add read consensus to extension SdBGs [default with FLASH]
   --no-extension-consensus     Use local assembly and SdBG without extension consensus
   --extension-consensus-mapper endmap|minimap2  Mapper for extension consensus [endmap]
-  --endmap-flanking-consensus   Carry consensus from flanking assemblies below k100 forward [default with Endmap extension]
+  --endmap-consensus-input stream|bam  Pipe Endmap SAM directly to refsort or retain a BAM checkpoint [stream]
+  --endmap-flanking-consensus   Add initial Endmap extensions to the first flanking graph and
+                               carry consensus from flanking assemblies below k100 forward [default]
   --no-endmap-flanking-consensus  Limit Endmap consensus inputs to the extension phase
   --no-debug-first-flanking-consensus  Skip first-round mapping when using Minimap2 consensus
   --no-local                   Disable read-based consensus and local assembly
@@ -191,7 +195,7 @@ Assembly:
   --flanking-k-list LIST       Override the flanking k-mer list
   --flanking-consensus-only    Skip iterative read edges through flanking k100 [default]
   --flanking-read-edges        Include iterative edges in lower-k flanking and Minimap2 extension
-  --samtools-consensus        Use Minimap2 with sorted BAM consensus (samtools on PATH)
+  --samtools-consensus        Use Minimap2 with sorted BAM consensus
   --no-samtools-consensus     Use Minimap2 with unsorted SAM consensus
   --flanking-end-anchors       Use separate 290 nt ends and restore saved contigs before the last round
   --flanking-stitched-anchors  Opt into the older stitched-anchor workflow
@@ -238,8 +242,8 @@ Use --initial-k to override the preset's initial assembly k. Extension and
 flanking follow their own lists with adjacent steps of at most 40.
 Phase-specific options override the shared list for that phase.
 Each extension round builds an SdBG from the cut-out ends and local extensions.
-With paired-read FLASH exports, endmap and samtools supply additional consensus
-extensions by default. This workflow requires samtools on PATH.
+With paired-read FLASH exports, Endmap streams alignments through refsort to
+produce additional consensus extensions. BAM modes use bundled SAMtools by default.
 Flanking assembles the pooled contigs and uses read-local assembly between
 SdBG rounds. Flanking rounds above
 k100 also use iterative read edges.
@@ -371,6 +375,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     }
     else if (key == "--no-extension-consensus") opt.extension_consensus = false;
     else if (key == "--extension-consensus-mapper") opt.extension_consensus_mapper = value();
+    else if (key == "--endmap-consensus-input") opt.endmap_consensus_input = value();
     else if (key == "--endmap-flanking-consensus") opt.endmap_flanking_consensus = true;
     else if (key == "--no-endmap-flanking-consensus") opt.endmap_flanking_consensus = false;
     else if (key == "--samtools-consensus" || key == "--no-samtools-consensus") {
@@ -532,37 +537,57 @@ class Driver {
     if (console || opt.verbose) std::cerr << line << '\n';
   }
   void core(const Args &arguments, const std::string &message, bool verbose = false,
-             const std::string &stdout_path = "", const Args &stdin_command = {}) {
+             const std::string &stdout_path = "", const std::vector<Args> &input_commands = {}) {
     log(message);
     Args command{"--core"}; command.insert(command.end(), arguments.begin(), arguments.end());
-    if (!stdin_command.empty()) log("input command " + Json(stdin_command).dump(), false);
+    for (const auto &input : input_commands) log("input command " + Json(input).dump(), false);
     log("command " + executable + " " + Json(command).dump(), false);
     logfile.flush();
-    run(executable, command, [&](const std::string &line) { log(line, verbose); }, stdout_path, stdin_command);
+    run(executable, command, [&](const std::string &line) { log(line, verbose); }, stdout_path, input_commands);
+  }
+  Args samtools_command(const Args &arguments) const {
+#ifdef KLONG_BUNDLED_SAMTOOLS
+    Args command{executable, "samtools"};
+#else
+    Args command{"samtools"};
+#endif
+    command.insert(command.end(), arguments.begin(), arguments.end());
+    return command;
   }
   void samtools(const Args &arguments, const std::string &message) {
     log(message);
-    log("command samtools " + Json(arguments).dump(), false);
-    run("samtools", arguments, [&](const std::string &line) { log(line); });
+    const Args command = samtools_command(arguments);
+    const Args args(command.begin() + 1, command.end());
+    log("command " + command.front() + " " + Json(args).dump(), false);
+    run(command.front(), args, [&](const std::string &line) { log(line); });
   }
   void check_samtools() const {
-    if (!opt.samtools_consensus || !opt.merge_pairs || opt.no_local ||
+#ifndef KLONG_BUNDLED_SAMTOOLS
+    if (!opt.merge_pairs || opt.no_local ||
         (opt.pe1.empty() && opt.pe12.empty())) return;
     const bool initial_seed = !opt.initial_k_list.empty();
-    const bool extension_consensus = (!opt.local_extension || opt.extension_consensus) &&
+    const bool endmap = opt.local_extension && opt.extension_sdbg && opt.extension_consensus &&
+        opt.extension_consensus_mapper == "endmap";
+    const bool extension_consensus = (endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus) &&
+        (!opt.local_extension || opt.extension_consensus) &&
         opt.extension_k_list.size() > (initial_seed ? 0u : 1u);
     const auto first_flanking_transition = opt.flanking_k_list.begin() +
         (initial_seed || !opt.extension_k_list.empty() ? 0 : 1);
-    const bool flanking_consensus = std::any_of(first_flanking_transition, opt.flanking_k_list.end(),
-        [&](int k) { return use_consensus(Phase::Flanking, k); });
+    const bool flanking_consensus = (opt.samtools_consensus &&
+        std::any_of(first_flanking_transition, opt.flanking_k_list.end(),
+            [&](int k) { return use_consensus(Phase::Flanking, k); })) ||
+        (use_endmap_flanking_consensus() && opt.endmap_consensus_input == "bam" &&
+         opt.flanking_k_list.size() > 1 && opt.flanking_k_list.front() < 100);
     if (!extension_consensus && !flanking_consensus) return;
     try {
       run("samtools", {"--version"}, [](const std::string &line) { std::cerr << line << '\n'; }, "/dev/null");
     } catch (const Error &error) {
-      const auto fallback = opt.extension_consensus ? "Use --no-extension-consensus to disable it. " :
-          "Use --no-samtools-consensus to use unsorted SAM consensus. ";
+      const auto fallback = endmap ? "Use --endmap-consensus-input stream for direct Endmap consensus. " :
+          opt.extension_consensus ? "Use --no-extension-consensus to disable it. " :
+              "Use --no-samtools-consensus to use unsorted SAM consensus. ";
       throw Error("BAM consensus requires a working samtools on PATH. " + std::string(fallback) + error.what());
     }
+#endif
   }
   void checkpoint(const std::string &name, const Args &outputs, const std::function<void()> &action,
                   const std::function<bool()> &recover = {}) {
@@ -677,6 +702,8 @@ class Driver {
     if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
     if (opt.extension_consensus_mapper != "minimap2" && opt.extension_consensus_mapper != "endmap")
       throw Error("--extension-consensus-mapper must be minimap2 or endmap");
+    if (opt.endmap_consensus_input != "stream" && opt.endmap_consensus_input != "bam")
+      throw Error("--endmap-consensus-input must be stream or bam");
     if (opt.count_backend != "ggcat" && opt.count_backend != "legacy")
       throw Error("--count-backend must be ggcat or legacy");
     if (opt.min_count == 1 && opt.count_backend == "legacy") opt.kmin_1pass = true;
@@ -751,7 +778,9 @@ class Driver {
     if (changed({"extension_k_list"}) ||
         (extension && changed({"flanking_consensus_only", "no_local", "local_extension",
                                 "extension_sdbg", "extension_consensus", "samtools_consensus"})) ||
-        (extension && opt.extension_consensus && changed({"extension_consensus_mapper"})))
+        (extension && opt.extension_consensus && changed({"extension_consensus_mapper"})) ||
+        (extension && opt.extension_consensus && opt.extension_consensus_mapper == "endmap" &&
+         changed({"endmap_consensus_input"})))
       return Rebuild::Extension;
     if (flanking_schedule || anchor_options ||
         changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local",
@@ -809,6 +838,8 @@ class Driver {
       previous.extension_consensus_mapper = saved_run.value("extension_consensus_mapper", std::string("minimap2"));
       previous.endmap_flanking_consensus = saved_run.value("endmap_flanking_consensus", false);
       previous.samtools_consensus = saved_run.value("samtools_consensus", false);
+      previous.endmap_consensus_input = saved_run.value("endmap_consensus_input",
+          std::string(previous.samtools_consensus ? "bam" : "stream"));
       const auto coverage = saved_run.value("lighter_coverage", 0.0);
       previous.lighter_alpha = saved_run.value("lighter_alpha", coverage ? 7.0 / coverage : 0.0);
       previous.lighter_auto_genome = previous.lighter_alpha && saved_run.value("lighter_auto_genome", false);
@@ -870,14 +901,10 @@ class Driver {
         if (before.at(it.key()) != it.value()) changes.push_back(it.key());
     }
     auto rebuild = opt.continue_mode ? resume_rebuild(previous, changes) : Rebuild::None;
-    // Older runs passed initial Endmap extensions directly into the pooled flanking graph.
-    for (auto it = completed.cbegin(); it != completed.cend(); ++it) {
-      const auto &key = it.key();
-      if (key.find("flanking/cut-out-graph-k") == 0 && key.find("-with-endmap-consensus") != std::string::npos &&
-          it.value() == true) {
+    if (use_endmap_flanking_consensus() && !opt.initial_k_list.empty()) {
+      saved["initial_endmap_flanking_input"] = true;
+      if (opt.continue_mode && !saved_run.value("initial_endmap_flanking_input", false))
         rebuild = std::max(rebuild, Rebuild::Flanking);
-        break;
-      }
     }
     if (opt.extension_consensus && opt.extension_consensus_mapper == "endmap") {
       saved["extension_endmap_version"] = kEndmapVersion;
@@ -1595,86 +1622,115 @@ class Driver {
       if (endmap) configuration["version"] = kEndmapVersion;
       configuration["queries"] = Json::array();
       for (const auto &query : queries) configuration["queries"].push_back(signature(query));
-      const auto raw = mapping + (opt.samtools_consensus ? "/reads.bam" : "/reads.sam");
-      const auto mapping_manifest = mapping + (opt.samtools_consensus ? "/mapping-bam.json" : "/mapping.json");
-      const Args alignments{raw};
+      const bool use_bam = endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus;
+      const bool stream = endmap && !use_bam;
+      const auto raw = mapping + (use_bam ? "/reads.bam" : "/reads.sam");
       const auto compression_threads = number(std::min(7, opt.num_cpu_threads - 1));
-      if (opt.samtools_consensus) configuration["format"] = "filtered-bam-compact-header-v1";
-      bool cached = false;
-      if (opt.continue_mode && exists(mapping_manifest)) {
-        Json previous = read_json(mapping_manifest);
-        cached = previous.value("configuration", Json()) == configuration && previous.value("outputs", Json()) == Json(alignments);
-        if (!exists(raw) || !size(raw)) cached = false;
-        if (cached && opt.samtools_consensus && previous.value("bam", Json()) != signature(raw)) cached = false;
-      }
-      if (!cached) {
-        remove_file(mapping_manifest);
-        Args args{endmap ? "endmap" : "minimap2"}; args.insert(args.end(), params.begin(), params.end());
-        const auto sam = opt.samtools_consensus ? mapping + "/reads.sam.tmp" : raw + ".tmp";
-        const auto targets = mapping + "/mapped-targets.tmp";
-        if (opt.samtools_consensus) args.insert(args.end(), {endmap ? "--targets" : "--sam-outward-targets", targets});
-        args.insert(args.end(), {"-o", sam, reference});
-        args.insert(args.end(), queries.begin(), queries.end());
-        try {
-          core(args, "Map assembly reads to k = " + number(k) + " contig ends (" +
-               number(queries.size()) + " read libraries, one index)", true);
-          if (opt.samtools_consensus) {
-            samtools({"view", "-b", "-1", "-@", compression_threads, "-t", targets, "-o", raw + ".tmp", sam},
-                     "Compress filtered alignments to BAM");
-            remove_file(sam); remove_file(targets);
-          }
-          replace(raw + ".tmp", raw);
-        } catch (...) {
-          remove_file(sam); remove_file(raw + ".tmp");
-          if (opt.samtools_consensus) remove_file(targets);
-          throw;
-        }
-        Json manifest{{"configuration", configuration}, {"outputs", alignments}};
-        if (opt.samtools_consensus) manifest["bam"] = signature(raw);
-        atomic_json(mapping_manifest, manifest);
-      } else log("Reuse contig-end mappings for k = " + number(k));
+      const auto map_message = "Map assembly reads to k = " + number(k) + " contig ends (" +
+          number(queries.size()) + " read libraries, one index)";
+      Args mapper{endmap ? "endmap" : "minimap2"};
+      mapper.insert(mapper.end(), params.begin(), params.end());
       auto alignment = raw;
-      if (opt.samtools_consensus) {
-        alignment = mapping + "/reads.sorted.bam";
-        const auto sort_manifest = mapping + "/sort-bam.json";
-        const auto source = signature(raw);
-        bool sorted = cached && exists(sort_manifest) && exists(alignment) && size(alignment);
-        if (sorted) {
-          const auto previous = read_json(sort_manifest);
-          sorted = previous.value("source", Json()) == source && previous.value("bam", Json()) == signature(alignment);
+      if (!stream) {
+        const auto mapping_manifest = mapping + (use_bam ? "/mapping-bam.json" : "/mapping.json");
+        const Args alignments{raw};
+        if (use_bam) configuration["format"] = "filtered-bam-compact-header-v1";
+        bool cached = false;
+        if (opt.continue_mode && exists(mapping_manifest)) {
+          Json previous = read_json(mapping_manifest);
+          cached = previous.value("configuration", Json()) == configuration && previous.value("outputs", Json()) == Json(alignments);
+          if (!exists(raw) || !size(raw)) cached = false;
+          if (cached && use_bam && previous.value("bam", Json()) != signature(raw)) cached = false;
         }
-        if (!sorted) {
-          remove_file(sort_manifest);
-          const auto scratch = mapping + "/bam-sort.tmp";
-          remove_tree(scratch);
-          mkdirs(scratch);
+        if (!cached) {
+          remove_file(mapping_manifest);
+          Args args = mapper;
+          const auto sam = use_bam ? mapping + "/reads.sam.tmp" : raw + ".tmp";
+          const auto targets = mapping + "/mapped-targets.tmp";
+          if (use_bam) args.insert(args.end(), {endmap ? "--targets" : "--sam-outward-targets", targets});
+          args.insert(args.end(), {"-o", sam, reference});
+          args.insert(args.end(), queries.begin(), queries.end());
           try {
-            samtools({"sort", "-@", number(std::min(16, opt.num_cpu_threads)), "-m", "256M", "-l", "1",
-                      "-T", scratch + "/chunk", "-O", "bam", "-o", alignment + ".tmp", raw},
-                     "Sort filtered BAM by reference and position");
-            replace(alignment + ".tmp", alignment);
+            core(args, map_message, true);
+            if (use_bam) {
+              samtools({"view", "-b", "-1", "-@", compression_threads, "-t", targets, "-o", raw + ".tmp", sam},
+                       "Compress filtered alignments to BAM");
+              remove_file(sam); remove_file(targets);
+            }
+            replace(raw + ".tmp", raw);
+          } catch (...) {
+            remove_file(sam); remove_file(raw + ".tmp");
+            if (use_bam) remove_file(targets);
+            throw;
+          }
+          Json manifest{{"configuration", configuration}, {"outputs", alignments}};
+          if (use_bam) manifest["bam"] = signature(raw);
+          atomic_json(mapping_manifest, manifest);
+        } else log("Reuse contig-end mappings for k = " + number(k));
+        if (use_bam && !endmap) {
+          alignment = mapping + "/reads.sorted.bam";
+          const auto sort_manifest = mapping + "/sort-bam.json";
+          const auto source = signature(raw);
+          bool sorted = cached && exists(sort_manifest) && exists(alignment) && size(alignment);
+          if (sorted) {
+            const auto previous = read_json(sort_manifest);
+            sorted = previous.value("source", Json()) == source && previous.value("bam", Json()) == signature(alignment);
+          }
+          if (!sorted) {
+            remove_file(sort_manifest);
+            const auto scratch = mapping + "/bam-sort.tmp";
             remove_tree(scratch);
-          } catch (...) { remove_tree(scratch); remove_file(alignment + ".tmp"); throw; }
-          atomic_json(sort_manifest, {{"source", source}, {"bam", signature(alignment)}});
-        } else log("Reuse sorted BAM for k = " + number(k));
+            mkdirs(scratch);
+            try {
+              samtools({"sort", "-@", number(std::min(16, opt.num_cpu_threads)), "-m", "256M", "-l", "1",
+                        "-T", scratch + "/chunk", "-O", "bam", "-o", alignment + ".tmp", raw},
+                       "Sort filtered BAM by reference and position");
+              replace(alignment + ".tmp", alignment);
+              remove_tree(scratch);
+            } catch (...) { remove_tree(scratch); remove_file(alignment + ".tmp"); throw; }
+            atomic_json(sort_manifest, {{"source", source}, {"bam", signature(alignment)}});
+          } else log("Reuse sorted BAM for k = " + number(k));
+        }
       }
       std::string extended = reference.substr(0, reference.size() - 3) + ".extended.fa";
       std::string stats = mapping + "/consensus.tsv";
       Args args{"endconsensus", "--independent-reads", "-t", number(opt.num_cpu_threads),
                 reference, extended + ".tmp", stats + ".tmp", alignment};
-      Args decode;
-      if (opt.samtools_consensus) {
+      std::vector<Args> input_commands;
+      if (stream) {
+        log(map_message);
+        Args command{executable, "--core"};
+        command.insert(command.end(), mapper.begin(), mapper.end());
+        command.push_back(reference);
+        command.insert(command.end(), queries.begin(), queries.end());
+        input_commands.push_back(std::move(command));
+      } else if (use_bam) {
+        Args decode{"view", "-@", compression_threads};
+        if (endmap) decode.push_back("-h");
+        decode.push_back(alignment);
+        input_commands.push_back(samtools_command(decode));
+      }
+      if (endmap) {
+        input_commands.push_back({executable, "--core", "refsort", "-t",
+                                  number(std::min(16, opt.num_cpu_threads)), "--tmp-dir", mapping});
+      }
+      if (!input_commands.empty()) {
         args.insert(args.begin() + 1, "--reference-sorted");
         args.back() = "-";
-        decode = {"samtools", "view", "-@", compression_threads, alignment};
       }
       try {
-        core(args, "Build outward contig-end consensus at k = " + number(k), true, "", decode);
+        core(args, "Build outward contig-end consensus at k = " + number(k), true, "", input_commands);
         replace(extended + ".tmp", extended); replace(extended + ".tmp.info", extended + ".info"); replace(stats + ".tmp", stats);
       } catch (...) { remove_file(extended + ".tmp"); remove_file(extended + ".tmp.info"); remove_file(stats + ".tmp"); throw; }
       Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v10"},
-                     {"reference", signature(reference)}, {"alignments", Json::array({signature(alignment)})}};
-      if (opt.samtools_consensus) consensus["input_mode"] = "reference-sorted-bam";
+                     {"reference", signature(reference)}};
+      if (stream) {
+        consensus["input_mode"] = "reference-grouped-stream";
+        consensus["mapping"] = configuration;
+      } else {
+        consensus["alignments"] = Json::array({signature(alignment)});
+        if (use_bam) consensus["input_mode"] = endmap ? "reference-grouped-bam" : "reference-sorted-bam";
+      }
       atomic_json(mapping + "/consensus.json", consensus);
       copy(extended, output + ".tmp"); copy(extended + ".info", output + ".info.tmp");
       replace(output + ".tmp", output); replace(output + ".info.tmp", output + ".info");
@@ -1756,8 +1812,9 @@ class Driver {
     });
   }
   enum class CutOutStage { Ends, Pool, Whole };
-  void cut_out_transition(int from, int to, const std::string &source, bool seeding,
-                          Args &earlier_assemblies, CutOutStage stage) {
+  std::string cut_out_transition(int from, int to, const std::string &source, bool seeding,
+                                 Args &earlier_assemblies, CutOutStage stage,
+                                 const std::string &initial_consensus = "") {
     const bool follow_pool = stage == CutOutStage::Whole;
     const bool with_local = use_local_input(assembly_phase, to);
     const bool local_ends = assembly_phase == Phase::Extension && opt.local_extension &&
@@ -1766,6 +1823,7 @@ class Driver {
     const std::string transition = "k" + number(from) + "-to-k" + number(to);
     std::string backbone, local_input, consensus_input;
     if (stage == CutOutStage::Pool) {
+      consensus_input = initial_consensus;
       const auto combined = contig(to) + ".last-assembly";
       backbone = combined + ".contigs.fa";
       checkpoint("cut-out-combine-" + transition, {backbone, backbone + ".info"}, [&]() {
@@ -1815,7 +1873,8 @@ class Driver {
     auto key = (local_ends ? (!consensus_input.empty() ? "cut-out-local-and-consensus-extension-graph-" :
                                                        "cut-out-local-extension-graph-") :
                             follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
-    if (!local_ends && !consensus_input.empty()) key += "-with-endmap-consensus";
+    if (stage == CutOutStage::Pool && !consensus_input.empty()) key += "-with-initial-endmap-consensus";
+    else if (!local_ends && !consensus_input.empty()) key += "-with-endmap-consensus";
     checkpoint(graph_checkpoint(key, assembly_phase, to), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"};
       auto common = graph_options(to, output, from);
@@ -1824,10 +1883,13 @@ class Driver {
       args.insert(args.end(), {"--contig", backbone});
       if (!local_input.empty()) args.insert(args.end(), {"--local_contig", local_input});
       if (!consensus_input.empty()) args.insert(args.end(), {"--addi_contig", consensus_input});
+      if (stage == CutOutStage::Pool && !consensus_input.empty())
+        log("Add saved initial Endmap extensions to flanking k = " + number(to));
       core(args, "Build cut-out " + std::string(assembly_phase == Phase::Extension ? "extension" : "flanking") +
                  " graph for k = " + number(to));
     });
     assemble(to, output);
+    return consensus_input;
   }
   void flanking_cut_out(int from, int to, const std::string &source, bool seeding, Args &earlier_assemblies) {
     const auto &ks = opt.flanking_k_list;
@@ -1837,6 +1899,7 @@ class Driver {
   }
   int run_extension_and_flanking(int current, bool initial_seed) {
     Args earlier_assemblies;
+    std::string initial_consensus;
     auto source = contig(current);
     auto extension_input = source + ".contigs.fa";
     const bool local_only = opt.local_extension && !opt.extension_sdbg && !opt.no_local;
@@ -1854,7 +1917,8 @@ class Driver {
         if (size(output)) extension_input = output;
         else log("No outward extensions at k = " + number(next) + ". Reuse the previous ends for the next round");
       } else {
-        cut_out_transition(current, next, source, seeding, earlier_assemblies, CutOutStage::Ends);
+        const auto consensus = cut_out_transition(current, next, source, seeding, earlier_assemblies, CutOutStage::Ends);
+        if (seeding && use_endmap_flanking_consensus()) initial_consensus = consensus;
       }
       current = next;
       source = contig(current);
@@ -1863,7 +1927,7 @@ class Driver {
     start_flanking();
     const int first = opt.flanking_k_list.front();
     log("Start pooled flanking at k = " + number(first) + " from extension k = " + number(current));
-    cut_out_transition(current, first, source, true, earlier_assemblies, CutOutStage::Pool);
+    cut_out_transition(current, first, source, true, earlier_assemblies, CutOutStage::Pool, initial_consensus);
     current = first;
     for (int next : opt.flanking_k_list) if (next > current) {
       cut_out_transition(current, next, contig(current), false, earlier_assemblies, CutOutStage::Whole);
@@ -2024,9 +2088,12 @@ class Driver {
       log("Enable Minimap2 consensus for first flanking k = " + number(first_flanking_k));
     else if (!local_assembly_round(Phase::Flanking, first_flanking_k))
       log("Skip alignment and consensus for flanking k = " + number(first_flanking_k));
-    if (opt.extension_consensus && !opt.no_local && !opt.extension_k_list.empty())
-      log("Add " + std::string(opt.extension_consensus_mapper == "endmap" ? "endmap" : "Minimap2") +
-          " with sorted BAM consensus to extension graphs");
+    if (opt.extension_consensus && !opt.no_local && !opt.extension_k_list.empty()) {
+      if (opt.extension_consensus_mapper == "endmap")
+        log("Add Endmap consensus using " + opt.endmap_consensus_input + " input to refsort");
+      else
+        log("Add Minimap2 consensus to extension graphs");
+    }
     if (use_endmap_flanking_consensus())
       log("Add Endmap consensus after flanking assemblies below k100");
     if (opt.flanking_consensus_only) {

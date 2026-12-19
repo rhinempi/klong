@@ -1,10 +1,11 @@
 # Contig-End Mapping and Consensus
 
 The native workflow handles mapping, consensus, and checkpoints in C++.
-New paired-read runs use Endmap and sorted-BAM consensus alongside streaming
+New paired-read runs use Endmap and streamed consensus alongside streaming
 local assembly in the extension graphs. Endmap reads the paired-read FLASH
 exports. The first flanking graph uses the pooled initial and extension
-assembly contigs. Flanking assemblies below k100 generate Endmap consensus for the next
+assembly contigs plus the saved Endmap consensus extensions from the initial
+assembly. Flanking assemblies below k100 generate Endmap consensus for the next
 graph when there is a following round. Use `--no-endmap-flanking-consensus`
 to limit consensus inputs to extension or `--no-extension-consensus` to run
 extension with streaming local assembly and SdBG alone.
@@ -68,7 +69,9 @@ those reads are selected using the corresponding full backbone.
 
 With `--extension-k-list`, the cut-out rounds run separately before
 flanking. The first flanking round uses the pool of full assemblies from
-extension and the initial assembly that seeded it. Later flanking rounds use
+extension and the initial assembly that seeded it. With Endmap flanking
+consensus enabled, the graph also receives the saved initial Endmap extensions.
+Later flanking rounds use
 the preceding flanking assembly in full. Flanking seed graphs through k100 have no `.local.fa`;
 later graphs use consensus through k100 and local assembly above k100.
 
@@ -123,25 +126,25 @@ for diagnostics, including those omitted from the FASTA.
 by a newline. Zero extensions produce an empty FASTA and `0 0` metadata. The
 next graph builder applies its usual minimum sequence length of next_k + 1.
 
-## BAM Mapping and Streaming Consensus
+## Endmap Streaming Consensus
 
-Use `--samtools-consensus` with `samtools` on PATH for Minimap2 and sorted BAM
-consensus. Use `--no-samtools-consensus` for Minimap2 and unsorted SAM.
-Existing runs resume with their saved mode. Use
-`--extension-consensus --extension-consensus-mapper endmap --endmap-flanking-consensus`
-to select the current paired-read default on continuation.
+Endmap pipes its SAM output through `refsort` to `endconsensus` by default.
+It emits the reference dictionary in FASTA order followed by unique outward
+alignments. Consensus reads the original FASTA alongside the grouped
+alignments and releases each reference's vote arrays after writing its
+consensus. The statistics include every FASTA reference.
 
-The mapper stages the filtered SAM and records the reference names and lengths used by its retained
-alignments. Samtools uses that dictionary to write compressed `reads.bam`.
-The dictionary preserves FASTA order and omits unused references. Klong
-removes the staged SAM and dictionary after conversion.
+Use `--endmap-consensus-input bam` to stage the filtered SAM and write a
+compressed `reads.bam` with a dictionary of the references with hits. SAMtools
+decodes the BAM with `view -h` into `refsort`, which pipes the grouped SAM into
+consensus. The BAM and mapping manifest can be reused on `--continue`.
+Use `--keep-tmp-files` to retain them after assembly completes. Older Endmap
+runs with BAM consensus resume in BAM mode and can reuse their raw BAM.
 
-Samtools sorts the filtered BAM into `reads.sorted.bam` using at most 16 sort
-threads and a 256 MiB sort buffer per thread. Both BAM files are kept in
-`flank_mapping/` with separate mapping and sorting manifests for resume.
-Consensus decodes the sorted BAM through a pipe, streams the original FASTA
-alongside the alignments, and releases each reference's vote arrays after
-writing its consensus. The statistics include every FASTA reference.
+Use `--endmap-consensus-input stream` to select the direct pipeline on
+continuation. `--samtools-consensus` still selects Minimap2 and
+coordinate-sorted BAM, with up to 16 sorting threads and 256 MiB per thread.
+`--no-samtools-consensus` selects Minimap2 and unsorted SAM.
 
 ### Group SAM by reference
 
@@ -151,15 +154,16 @@ each alignment. It sets `GO:reference` in the output header. Positions within
 each reference group may be in any order.
 
 ```sh
-samtools view -@ 7 -h reads.bam |
-  klong refsort -t 16 --tmp-dir scratch > reads.grouped.sam
-
-klong endconsensus --reference-sorted --independent-reads \
-  ends.fa extended.fa consensus.tsv - < reads.grouped.sam
+set -o pipefail
+mkdir -p scratch
+klong endmap -t 16 ends.fa flash_reads.fa.gz |
+  klong refsort -t 16 --tmp-dir scratch |
+  klong endconsensus --reference-sorted --independent-reads ends.fa extended.fa consensus.tsv -
 ```
 
-Decoding with `samtools view -h` passes the reference dictionary to the sorter.
-For consensus, the dictionary must follow the input FASTA order. The
+For a saved BAM, start the pipe with `klong samtools view -@ 7 -h reads.bam`
+to pass its reference dictionary to the sorter.
+For consensus, the dictionary must follow the input FASTA order.
 The total working budget at startup is the smaller of 60 GiB and available
 memory. Available memory accounts for Linux host RAM and remaining space
 under detected cgroup v2 memory limits. `--memory-mib` can lower the budget,

@@ -6,7 +6,15 @@
 int klong_core_main(int argc, char **argv);
 namespace native { int workflow_main(int argc, char **argv); }
 
+#ifdef KLONG_BUNDLED_SAMTOOLS
+extern "C" int klong_samtools_main(int argc, char **argv);
+#endif
+
 int main(int argc, char **argv) {
+#ifdef KLONG_BUNDLED_SAMTOOLS
+  if (argc > 1 && std::strcmp(argv[1], "samtools") == 0)
+    return klong_samtools_main(argc - 1, argv + 1);
+#endif
   if (argc > 1 && std::strcmp(argv[1], "--core") == 0)
     return klong_core_main(argc - 1, argv + 1);
   if (argc > 1 && std::strcmp(argv[1], "--native-decompress") == 0) {
@@ -25,8 +33,14 @@ int main(int argc, char **argv) {
     } catch (const std::exception &error) { std::cerr << error.what() << '\n'; return 1; }
   }
   if (argc > 1 && std::strcmp(argv[1], "--native-info") == 0) {
+#ifdef KLONG_BUNDLED_SAMTOOLS
+    constexpr bool bundled_samtools = true;
+#else
+    constexpr bool bundled_samtools = false;
+#endif
     std::cout << native::Json({{"workflow", "native-cpp"}, {"python_required", false},
-                              {"core_linked", true}, {"bundled_pigz", native::bundled_pigz_size > 0}}).dump() << '\n';
+                              {"core_linked", true}, {"bundled_pigz", native::bundled_pigz_size > 0},
+                              {"bundled_samtools", bundled_samtools}}).dump() << '\n';
     return 0;
   }
   if (argc > 1 && argv[1][0] != '-') return klong_core_main(argc, argv);

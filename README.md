@@ -20,14 +20,14 @@ optimizations for edge deduplication and graph cleaning.
 
 ### Prerequisites
 
--   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, C/C++11 compilers with OpenMP, Rust/Cargo 1.94 or newer, and `patch`.
--   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2) and `samtools` on PATH for paired-read extension consensus. Endmap, FLASH, Minimap2, the GGCAT helper, and optional pigz are built with Klong. Python is only needed for the optional regression-test harness.
+-   For building: zlib and bzip2 development headers, CMake &gt;= 3.5, GNU Make, C/C++11 compilers with OpenMP, Rust/Cargo 1.94 or newer, and `patch`.
+-   For running: standard OS shared libraries (C/C++ runtime, OpenMP, zlib, bzip2). Endmap, FLASH, Minimap2, SAMtools, the GGCAT helper, and optional pigz are built with Klong. Python is only needed for the optional regression-test harness.
 
 Install Rust with Cargo, then install the system packages on Ubuntu/Debian.
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev samtools
+sudo apt-get install -y git build-essential cmake patch zlib1g-dev libbz2-dev
 ```
 
 ```sh
@@ -49,6 +49,9 @@ cmake --build . --target simple_test
 The executable is `build/klong`, with the patched GGCAT helper embedded.
 Cargo fetches the locked GGCAT dependencies on the first build.
 Use `-DBUNDLED_GGCAT=OFF` for a legacy-only build without Rust.
+SAMtools and HTSlib link directly into `build/klong` from vendored source.
+Run `./klong samtools --version` to check the bundled version.
+Configure with `-DBUNDLED_SAMTOOLS=OFF` to use an installed `samtools` on `PATH`.
 
 Pigz is compiled and embedded by default;
 if its optional build fails, the executable still builds and uses native zlib gzip.
@@ -85,10 +88,11 @@ the intermediate graphs, mappings, and consensus files for inspection.
 - Paired FASTQ libraries are merged with bundled FLASH by default. Both
   the merged reads and the unmerged mates feed the binary library and
   consensus mapping. Use `--no-merge-pairs` for paired FASTA.
-- Endmap and reference-sorted BAM consensus supply extra graph inputs during
-  extension and flanking. Use `--no-endmap-flanking-consensus` to limit consensus
-  inputs to extension or `--no-extension-consensus` to run extension with
-  streaming local assembly and SdBG alone.
+- Endmap streams through `refsort` to supply extra graph inputs during
+  extension and flanking. Use `--endmap-consensus-input bam` to retain reusable
+  alignments during the run, and `--keep-tmp-files` to keep them afterward.
+  Use `--no-endmap-flanking-consensus` to limit consensus inputs to extension,
+  or `--no-extension-consensus` for extension with streaming local assembly and SdBG alone.
 - Core utilities are available as subcommands, including `klong minimap2`,
   `klong flash`, and `klong contig2fastg`. Edge reports are opt-in through
   `prefixbf --human_readable 1` or `KLONG_HUMAN_READABLE_OUTPUT=1` for direct

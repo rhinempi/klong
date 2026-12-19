@@ -39,6 +39,8 @@ class NativeWorkflowTest(unittest.TestCase):
         cls.environment['PATH'] = ''
         cls.environment['PYTHONHOME'] = '/no-python-installed'
         cls.environment['PYTHONPATH'] = '/no-python-installed'
+        info = subprocess.check_output([str(cls.binary), '--native-info'], env=cls.environment, text=True)
+        cls.bundled_samtools = json.loads(info).get('bundled_samtools', False)
         rng = random.Random(9182)
         cls.genome = ''.join(rng.choice('ACGT') for _ in range(1400))
         complement = str.maketrans('ACGT', 'TGCA')
@@ -75,11 +77,16 @@ class NativeWorkflowTest(unittest.TestCase):
                               '-o', output] + list(extra), binary=binary, env=env)
         return output
 
-    def test_paired_minimap2_consensus_can_use_sorted_bam(self):
+    def samtools_environment(self):
+        if self.bundled_samtools:
+            return self.environment
         if not shutil.which('samtools'):
-            self.skipTest('samtools is required to exercise the BAM consensus path')
+            self.skipTest('BAM consensus requires samtools when built without the bundled version')
+        return dict(self.environment, PATH=os.environ['PATH'])
+
+    def test_paired_minimap2_consensus_can_use_sorted_bam(self):
         output = self.root / 'bam consensus'
-        env = dict(self.environment, PATH=os.environ['PATH'])
+        env = self.samtools_environment()
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '1', '--samtools-consensus',
                      '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output], env=env)
         self.assertTrue(json.loads((output / 'options.json').read_text())['samtools_consensus'])
@@ -87,50 +94,56 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertTrue((mapping / 'reads.sorted.bam').is_file())
         self.assertEqual(json.loads((mapping / 'consensus.json').read_text())['input_mode'],
                          'reference-sorted-bam')
+        if self.bundled_samtools:
+            self.assertTrue(self.invoke(['samtools', '--version']).stdout.startswith('samtools '))
+            self.invoke(['samtools', 'quickcheck', mapping / 'reads.sorted.bam'])
         resumed = self.invoke(['--continue', '-o', output])
         self.assertIn('Assembly already completed:', resumed.stderr)
 
-    def test_default_extension_consensus_reports_missing_samtools(self):
+    def test_endmap_bam_consensus_reports_missing_samtools(self):
+        if self.bundled_samtools:
+            self.skipTest('missing samtools applies only to builds without bundled samtools')
         output = self.root / 'missing samtools'
         result = self.invoke(['-1', self.first, '-2', self.second, '--presets', '1',
+                              '--endmap-consensus-input', 'bam',
                               '-t', '2', '-m', '200000000', '-o', output], check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('BAM consensus requires a working samtools on PATH', result.stderr)
-        self.assertIn('--no-extension-consensus', result.stderr)
+        self.assertIn('--endmap-consensus-input stream', result.stderr)
         self.assertFalse((output / 'tmp/flash').exists())
 
-    def test_default_endmap_adds_sorted_bam_consensus_to_extension_and_low_k_flanking(self):
-        if not shutil.which('samtools'):
-            self.skipTest('samtools is required to exercise extension consensus')
+    def test_default_endmap_streams_consensus_for_extension_and_low_k_flanking(self):
         output = self.root / 'extension consensus'
-        env = dict(self.environment, PATH=os.environ['PATH'])
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
-                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output], env=env)
+                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['local_extension'] and options['extension_consensus'])
         self.assertEqual(options['extension_consensus_mapper'], 'endmap')
         self.assertTrue(options['endmap_flanking_consensus'])
-        self.assertTrue(options['samtools_consensus'])
+        self.assertEqual(options['endmap_consensus_input'], 'stream')
         log = (output / 'log').read_text()
         self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', log), ['61', '21', '31', '81'])
         self.assertEqual(log.count('End mapper index:'), 4)
+        self.assertEqual(log.count('"--core","refsort"'), 4)
         self.assertNotIn('["--core","minimap2"', log)
         self.assertEqual(re.findall(r'Local assembly for extension k = (\d+)', log), ['21', '31', '41'])
         commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                     if '["--core","seq2sdbg"' in line]
         with_consensus = [args for args in commands if '--addi_contig' in args]
-        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '101'])
+        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '81', '101'])
         for k, args in zip((21, 31, 41), with_consensus):
             stage = output / f'tmp/extension/k{k}/extension-consensus'
             self.assertEqual(args[args.index('--addi_contig') + 1], str(stage / 'extensions.fa'))
             self.assertIn('--local_contig', args)
-            self.assertTrue((stage / 'flank_mapping/reads.sorted.bam').is_file())
             manifest = json.loads((stage / 'flank_mapping/consensus.json').read_text())
-            self.assertEqual(manifest['input_mode'], 'reference-sorted-bam')
+            self.assertEqual(manifest['input_mode'], 'reference-grouped-stream')
+            self.assertEqual(manifest['mapping']['version'], 'endmap-v2')
+            self.assertFalse(list((stage / 'flank_mapping').glob('reads.*')))
         k81 = next(args for args in commands if args[args.index('-k') + 1] == '81')
         pool = output / 'intermediate_contigs/flanking/k81.last-assembly.contigs.fa'
         self.assertEqual(k81[k81.index('--contig') + 1], str(pool))
-        self.assertNotIn('--addi_contig', k81)
+        initial_extensions = output / 'tmp/extension/k21/extension-consensus/extensions.fa'
+        self.assertEqual(k81[k81.index('--addi_contig') + 1], str(initial_extensions))
         self.assertNotIn('--local_contig', k81)
         contigs = output / 'intermediate_contigs'
         expected_pool = list(fasta(contigs / 'k61.contigs.fa').values())
@@ -141,50 +154,49 @@ class NativeWorkflowTest(unittest.TestCase):
         flanking_stage = output / 'tmp/flanking/k101/flanking-consensus'
         self.assertEqual(k101[k101.index('--addi_contig') + 1], str(flanking_stage / 'extensions.fa'))
         self.assertIn('--local_contig', k101)
-        self.assertTrue((flanking_stage / 'flank_mapping/reads.sorted.bam').is_file())
+        self.assertFalse(list((flanking_stage / 'flank_mapping').glob('reads.*')))
         self.assertEqual(re.findall(r'Local assembly for flanking k = (\d+)', log), ['101', '121', '141'])
         checkpoint_path = output / 'checkpoints.native.json'
         checkpoints = json.loads(checkpoint_path.read_text())
         pooled = 'flanking/cut-out-graph-k41-to-k81'
-        displaced = pooled + '-with-endmap-consensus-without-consensus'
-        checkpoints[displaced] = checkpoints.pop(pooled + '-without-consensus')
+        previous_pool = pooled + '-without-consensus'
+        current_pool = pooled + '-with-initial-endmap-consensus-without-consensus'
+        checkpoints[previous_pool] = checkpoints.pop(current_pool)
         checkpoint_path.write_text(json.dumps(checkpoints))
-        migrated_pool = self.invoke(['--continue', '-o', output], env=env)
+        options_path = output / 'options.json'
+        options = json.loads(options_path.read_text())
+        self.assertTrue(options.pop('initial_endmap_flanking_input'))
+        options_path.write_text(json.dumps(options))
+        migrated_pool = self.invoke(['--continue', '-o', output])
         self.assertIn('Reuse native checkpoint: extension/assemble-k41', migrated_pool.stderr)
         self.assertIn('Build cut-out flanking graph for k = 81', migrated_pool.stderr)
-        self.assertNotIn(displaced, json.loads(checkpoint_path.read_text()))
-        stages = [output / f'tmp/extension/k{k}/extension-consensus' for k in (21, 31, 41)]
-        for stage in stages + [flanking_stage]:
-            manifest = stage / 'flank_mapping/mapping-bam.json'
-            data = json.loads(manifest.read_text())
-            self.assertEqual(data['configuration']['version'], 'endmap-v2')
-            data['configuration']['version'] = 'endmap-v1'
-            manifest.write_text(json.dumps(data))
-        options_path = output / 'options.json'
+        self.assertNotIn('Map assembly reads to k = 61', migrated_pool.stderr)
+        self.assertNotIn(previous_pool, json.loads(checkpoint_path.read_text()))
+        self.assertIn(current_pool, json.loads(checkpoint_path.read_text()))
+        self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
         options = json.loads(options_path.read_text())
         self.assertEqual(options.pop('extension_endmap_version'), 'endmap-v2')
         options_path.write_text(json.dumps(options))
-        migrated = self.invoke(['--continue', '-o', output], env=env)
+        migrated = self.invoke(['--continue', '-o', output])
         self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', migrated.stderr)
         self.assertEqual(migrated.stderr.count('End mapper index:'), 4)
-        minimap = self.invoke(['--continue', '--extension-consensus-mapper', 'minimap2', '-o', output], env=env)
-        self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', minimap.stderr), ['61', '21', '31'])
-        self.assertNotIn('End mapper index:', minimap.stderr)
+        if self.bundled_samtools or shutil.which('samtools'):
+            minimap = self.invoke(['--continue', '--extension-consensus-mapper', 'minimap2', '-o', output],
+                                  env=self.samtools_environment())
+            self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', minimap.stderr), ['61', '21', '31'])
+            self.assertNotIn('End mapper index:', minimap.stderr)
         resumed = self.invoke(['--continue', '--no-extension-consensus', '-o', output])
         self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', resumed.stderr)
         self.assertIn('Build cut-out extension graph for k = 21', resumed.stderr)
         self.assertNotIn('Map assembly reads to', resumed.stderr)
 
     def test_endmap_flanking_consensus_maps_low_k_sources_after_pooling(self):
-        if not shutil.which('samtools'):
-            self.skipTest('samtools is required to exercise Endmap flanking consensus')
         output = self.root / 'Endmap flanking consensus'
-        env = dict(self.environment, PATH=os.environ['PATH'])
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '2', '--flanking-k-list', '81,91,101,121',
-                     '--no-endmap-flanking-consensus', '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output], env=env)
+                     '--no-endmap-flanking-consensus', '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
         log_path = output / 'log'
         previous_log = log_path.read_text()
-        result = self.invoke(['--continue', '--endmap-flanking-consensus', '-o', output], env=env)
+        result = self.invoke(['--continue', '--endmap-flanking-consensus', '-o', output])
         self.assertIn('Reuse native checkpoint: extension/assemble-k41', result.stderr)
         self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', result.stderr), ['81', '91'])
         self.assertEqual(re.findall(r'Local assembly for flanking k = (\d+)', result.stderr), ['91', '101', '121'])
@@ -194,15 +206,47 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual([args[args.index('-k') + 1] for args in graphs], ['81', '91', '101', '121'])
         consensus = [args[args.index('--addi_contig') + 1] for args in graphs if '--addi_contig' in args]
         self.assertEqual(consensus, [str(output / path) for path in (
+            'tmp/extension/k21/extension-consensus/extensions.fa',
             'tmp/flanking/k91/flanking-consensus/extensions.fa',
             'tmp/flanking/k101/flanking-consensus/extensions.fa',
         )])
         for path in consensus:
             mapping = Path(path).parent / 'flank_mapping'
             manifest = json.loads((mapping / 'consensus.json').read_text())
-            self.assertEqual(manifest['input_mode'], 'reference-sorted-bam')
-        self.assertNotIn('--addi_contig', graphs[0])
+            self.assertEqual(manifest['input_mode'], 'reference-grouped-stream')
         self.assertNotIn('--addi_contig', graphs[-1])
+
+    def test_endmap_bam_feeds_refsort_and_reuses_alignments(self):
+        env = self.samtools_environment()
+        output = self.root / 'Endmap BAM checkpoint'
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2', '--extension-k-list', '21',
+                     '--flanking-k-list', '81,101', '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
+        stage = output / 'tmp/extension/k21/extension-consensus'
+        mapping = stage / 'flank_mapping'
+        expected_consensus = (stage / 'extensions.fa').read_bytes()
+        expected_stats = (mapping / 'consensus.tsv').read_bytes()
+        switched = self.invoke(['--continue', '--endmap-consensus-input', 'bam', '-o', output], env=env)
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', switched.stderr)
+        self.assertIn('Compress filtered alignments to BAM', switched.stderr)
+        self.assertIn('refsort:', switched.stderr)
+        self.assertTrue((mapping / 'reads.bam').is_file())
+        self.assertFalse((mapping / 'reads.sorted.bam').exists())
+        manifest = json.loads((mapping / 'consensus.json').read_text())
+        self.assertEqual(manifest['input_mode'], 'reference-grouped-bam')
+        self.assertEqual((stage / 'extensions.fa').read_bytes(), expected_consensus)
+        self.assertEqual((mapping / 'consensus.tsv').read_bytes(), expected_stats)
+
+        # Older Endmap runs recorded only the common SAMtools option.
+        options_path = output / 'options.json'
+        options = json.loads(options_path.read_text())
+        self.assertEqual(options.pop('endmap_consensus_input'), 'bam')
+        options_path.write_text(json.dumps(options))
+        (stage / 'extensions.fa').unlink()
+        (output / 'done').unlink()
+        resumed = self.invoke(['--continue', '-o', output], env=env)
+        self.assertIn('Reuse contig-end mappings for k = 61', resumed.stderr)
+        self.assertEqual((stage / 'extensions.fa').read_bytes(), expected_consensus)
+        self.assertEqual(json.loads(options_path.read_text())['endmap_consensus_input'], 'bam')
 
     def test_strict_endmap_matches_exhaustive_ungapped_overlaps(self):
         rng = random.Random(37)

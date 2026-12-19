@@ -1,6 +1,7 @@
 #include "platform.h"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cerrno>
@@ -227,20 +228,25 @@ void install_signals() {
 }
 void run(const std::string &executable, const std::vector<std::string> &arguments,
          const std::function<void(const std::string &)> &stderr_line, const std::string &stdout_path,
-         const std::vector<std::string> &stdin_command, bool watch_idle) {
+         const std::vector<std::vector<std::string>> &input_commands, bool watch_idle) {
   if (interrupted) throw Error("Interrupted");
+  std::vector<std::array<int, 2>> inputs(input_commands.size());
+  for (auto &input : inputs) input.fill(-1);
+  const auto close_inputs = [&]() {
+    for (const auto &input : inputs) {
+      if (input[0] >= 0) { close(input[0]); close(input[1]); }
+    }
+  };
   int pipes[2];
   if (pipe(pipes)) throw Error("Cannot create subprocess pipe");
-  int input[2] = {-1, -1};
-  if (!stdin_command.empty() && pipe(input)) {
-    close(pipes[0]); close(pipes[1]);
-    throw Error("Cannot create subprocess input pipe");
+  for (auto &input : inputs) {
+    if (pipe(input.data())) {
+      close_inputs(); close(pipes[0]); close(pipes[1]);
+      throw Error("Cannot create subprocess input pipe");
+    }
   }
-  auto close_input = [&]() {
-    if (input[0] >= 0) { close(input[0]); close(input[1]); }
-  };
   auto start = [&](const std::string &program, const std::vector<std::string> &args,
-                   pid_t group, bool producer) -> pid_t {
+                   pid_t group, int read_fd, int write_fd) -> pid_t {
     std::vector<char *> argv{const_cast<char *>(program.c_str())};
     for (const auto &arg : args) argv.push_back(const_cast<char *>(arg.c_str()));
     argv.push_back(nullptr);
@@ -253,34 +259,35 @@ void run(const std::string &executable, const std::vector<std::string> &argument
     signal(SIGINT, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGPIPE, SIG_DFL);
     if (dup2(pipes[1], STDERR_FILENO) < 0) _exit(126);
     close(pipes[0]); close(pipes[1]);
-    if (producer) {
-      if (dup2(input[1], STDOUT_FILENO) < 0) _exit(126);
-    } else {
-      if (input[0] >= 0 && dup2(input[0], STDIN_FILENO) < 0) _exit(126);
-      if (!stdout_path.empty()) {
-        int output = open(stdout_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
-        if (output < 0 || dup2(output, STDOUT_FILENO) < 0) _exit(126);
-        close(output);
-      }
+    if (read_fd >= 0 && dup2(read_fd, STDIN_FILENO) < 0) _exit(126);
+    if (write_fd >= 0) {
+      if (dup2(write_fd, STDOUT_FILENO) < 0) _exit(126);
+    } else if (!stdout_path.empty()) {
+      int output = open(stdout_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0666);
+      if (output < 0 || dup2(output, STDOUT_FILENO) < 0) _exit(126);
+      close(output);
     }
-    close_input();
+    close_inputs();
     setenv("KLONG_HUMAN_READABLE_OUTPUT", "0", 1);
     execvp(program.c_str(), argv.data());
     dprintf(STDERR_FILENO, "Cannot execute %s: %s\n", program.c_str(), std::strerror(errno));
     _exit(127);
   };
+  std::vector<pid_t> producers(inputs.size(), -1);
   std::cout.flush(); std::cerr.flush(); fflush(nullptr);
-  pid_t pid = start(executable, arguments, 0, false);
+  pid_t pid = start(executable, arguments, 0, inputs.empty() ? -1 : inputs.back()[0], -1);
   if (pid < 0) {
-    close_input(); close(pipes[0]); close(pipes[1]);
+    close_inputs(); close(pipes[0]); close(pipes[1]);
     throw Error("Cannot fork subprocess");
   }
   active_child = pid;
-  pid_t producer = -1;
-  if (!stdin_command.empty()) {
-    producer = start(stdin_command.front(), {stdin_command.begin() + 1, stdin_command.end()}, pid, true);
+  for (size_t i = inputs.size(); i-- > 0;) {
+    const auto &command = input_commands[i];
+    producers[i] = start(command.front(), {command.begin() + 1, command.end()}, pid,
+                         i ? inputs[i - 1][0] : -1, inputs[i][1]);
+    if (producers[i] < 0) break;
   }
-  close_input(); close(pipes[1]);
+  close_inputs(); close(pipes[1]);
   if (interrupted) kill(-pid, SIGTERM);
   FILE *stream = fdopen(pipes[0], "r");
   char *line = nullptr;
@@ -323,7 +330,7 @@ void run(const std::string &executable, const std::vector<std::string> &argument
         }
       });
     }
-    if (!stdin_command.empty() && producer < 0) throw Error("Cannot fork input subprocess");
+    if (!producers.empty() && producers.front() < 0) throw Error("Cannot fork input subprocess");
     ssize_t length;
     while ((length = getline(&line, &capacity, stream)) >= 0) {
       while (length && (line[length - 1] == '\n' || line[length - 1] == '\r')) --length;
@@ -334,12 +341,21 @@ void run(const std::string &executable, const std::vector<std::string> &argument
     fclose(stream); stream = nullptr;
     finish_watch();
     int result = wait_child(pid); pid = -1;
-    int input_result = producer > 0 ? wait_child(producer) : 0;
-    producer = -1;
+    std::string failed_input;
+    int input_result = 0;
+    for (size_t i = 0; i < producers.size(); ++i) {
+      const auto status = wait_child(producers[i]);
+      producers[i] = -1;
+      // A downstream failure can close the pipe before its producer finishes.
+      if (status && (!input_result || input_result == 128 + SIGPIPE)) {
+        input_result = status;
+        failed_input = input_commands[i][0];
+      }
+    }
     active_child = -1;
     if (read_error && !interrupted) throw Error("Cannot read subprocess diagnostics");
     if (input_result != 0 && (result == 0 || input_result != 128 + SIGPIPE))
-      throw Error("Input subcommand failed (exit " + std::to_string(input_result) + "): " + stdin_command.front());
+      throw Error("Input subcommand failed (exit " + std::to_string(input_result) + "): " + failed_input);
     if (interrupted) throw Error("Interrupted");
     if (stalled) throw SubcommandError("Subcommand made no CPU or I/O progress: " + executable, 75);
     if (result != 0) throw SubcommandError("Subcommand failed (exit " + std::to_string(result) + "): " +
@@ -349,7 +365,7 @@ void run(const std::string &executable, const std::vector<std::string> &argument
     if (active_child > 0) kill(-active_child, SIGTERM);
     active_child = -1;
     if (pid > 0) wait_child(pid);
-    if (producer > 0) wait_child(producer);
+    for (const auto producer : producers) if (producer > 0) wait_child(producer);
     free(line);
     if (stream) fclose(stream);
     throw;
