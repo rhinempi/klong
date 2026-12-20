@@ -4,6 +4,7 @@
 
 #include "hash_mapper.h"
 #include <cstring>
+#include <stdexcept>
 #include "sequence/io/contig/contig_reader.h"
 #include "utils/utils.h"
 
@@ -52,25 +53,34 @@ inline int Mismatch(uint32_t x, uint32_t y) {
   return kmlib::bit::Popcount(x);
 }
 
+bool EndsWith(const kstring_t &name, const char *suffix, size_t length) {
+  return name.l >= length && std::memcmp(name.s + name.l - length, suffix, length) == 0;
+}
+
 }  // namespace
 
 void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
-                              int32_t seed_kmer_size, int32_t sparsity, bool extend_ends) {
+                              int32_t seed_kmer_size, int32_t sparsity, bool extend_ends,
+                              bool consensus_ends) {
   seed_kmer_size_ = seed_kmer_size;
   ContigReader reader(contig_file);
   reader.SetMinLen(min_len)->SetDiscardFlag(contig_flag::kLoop);
-  auto sizes = reader.GetNumContigsAndBases();
   refseq_.Clear();
-  refseq_.ReserveSequences(sizes.first);
-  refseq_.ReserveBases(sizes.second);
-  if (extend_ends) {
+  outward_ends_.clear();
+  if (!consensus_ends) {
+    const auto sizes = reader.GetNumContigsAndBases();
+    refseq_.ReserveSequences(sizes.first);
+    refseq_.ReserveBases(sizes.second);
+  }
+  if (extend_ends || consensus_ends) {
     while (auto record = reader.ReadNext()) {
-      if (record->seq.l < static_cast<size_t>(min_len)) continue;
+      if (consensus_ends && record->seq.l == 0)
+        throw std::runtime_error("Empty consensus reference in " + contig_file);
+      if (!consensus_ends && record->seq.l < static_cast<size_t>(min_len)) continue;
       auto ends = 3;
-      const auto name = record->name.s;
-      const auto length = record->name.l;
-      if (length >= 10 && std::memcmp(name + length - 10, "|cut_start", 10) == 0) ends = 1;
-      if (length >= 8 && std::memcmp(name + length - 8, "|cut_end", 8) == 0) ends = 2;
+      const auto &name = record->name;
+      if (EndsWith(name, "|cut_start", 10) || (consensus_ends && EndsWith(name, "|start", 6))) ends = 1;
+      if (EndsWith(name, "|cut_end", 8) || (consensus_ends && EndsWith(name, "|end", 4))) ends = 2;
       outward_ends_.push_back(ends);
       refseq_.AppendStringSequence(record->seq.s, record->seq.l);
     }

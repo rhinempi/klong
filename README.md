@@ -7,8 +7,10 @@ initial assembly, extension, and flanking. Each preset uses one k-mer size for
 initial assembly. Custom initial schedules can use multiple sizes with edge
 reduction. Each extension round uses streaming local assembly to extend contig
 ends before building and assembling an SdBG. With paired-read FLASH exports,
-the graph also receives outward consensus extensions from Endmap alignments
-in sorted BAM. Consensus from flanking assemblies below k100 also contributes
+the graph also receives outward consensus extensions from locally recruited
+reads. Use `--pooled-flanking-consensus` to add consensus from the pooled
+contig ends to the first flanking graph.
+Consensus from flanking assemblies below k100 also contributes
 to subsequent flanking graphs. Klong includes
 optimizations for edge deduplication and graph cleaning.
 
@@ -88,10 +90,11 @@ the intermediate graphs, mappings, and consensus files for inspection.
 - Paired FASTQ libraries are merged with bundled FLASH by default. Both
   the merged reads and the unmerged mates feed the binary library and
   consensus mapping. Use `--no-merge-pairs` for paired FASTA.
-- Endmap streams through `refsort` to supply extra graph inputs during
-  extension and flanking. Use `--endmap-consensus-input bam` to retain reusable
-  alignments during the run, and `--keep-tmp-files` to keep them afterward.
-  Use `--no-endmap-flanking-consensus` to limit consensus inputs to extension,
+- Local recruitment streams grouped alignments to consensus during
+  extension and flanking, retaining up to three reads per end and overlap
+  length. Use `--extension-consensus-mapper endmap` for Endmap, or
+  `--endmap-consensus-input bam` in a fresh run for reusable Endmap alignments.
+  Use `--no-endmap-flanking-consensus` to skip consensus after low-k flanking assemblies,
   or `--no-extension-consensus` for extension with streaming local assembly and SdBG alone.
 - Core utilities are available as subcommands, including `klong minimap2`,
   `klong flash`, and `klong contig2fastg`. Edge reports are opt-in through

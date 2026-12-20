@@ -94,9 +94,12 @@ struct Options {
   bool local_extension = true;
   bool extension_sdbg = true;
   bool extension_consensus = true;
-  std::string extension_consensus_mapper = "endmap";
+  std::string extension_consensus_mapper = "local";
+  int recruit_max_reads_per_end = 0;
+  bool recruit_keep_all = false;
   std::string endmap_consensus_input = "stream";
   bool endmap_flanking_consensus = true;
+  bool pooled_flanking_consensus = false;
   bool samtools_consensus = true;
   bool lighter = false;
   int lighter_k = 17;
@@ -132,8 +135,11 @@ Json saved_options(const Options &options) {
   saved["extension_sdbg"] = options.extension_sdbg;
   saved["extension_consensus"] = options.extension_consensus;
   saved["extension_consensus_mapper"] = options.extension_consensus_mapper;
+  saved["recruit_max_reads_per_end"] = options.recruit_max_reads_per_end;
+  saved["recruit_keep_all"] = options.recruit_keep_all;
   saved["endmap_consensus_input"] = options.endmap_consensus_input;
   saved["endmap_flanking_consensus"] = options.endmap_flanking_consensus;
+  saved["pooled_flanking_consensus"] = options.pooled_flanking_consensus;
   saved["samtools_consensus"] = options.samtools_consensus;
   saved["lighter_alpha"] = options.lighter_alpha;
   saved["lighter_auto_genome"] = options.lighter_auto_genome;
@@ -180,10 +186,14 @@ Contig-end extension:
   --local-extension            Extend contig ends with local assembly, then assemble an SdBG [default]
   --extension-consensus        Add read consensus to extension SdBGs [default with FLASH]
   --no-extension-consensus     Use local assembly and SdBG without extension consensus
-  --extension-consensus-mapper endmap|minimap2  Mapper for extension consensus [endmap]
+  --extension-consensus-mapper local|endmap|minimap2  Mapper for extension consensus [local]
+  --recruit-max-reads-per-end N  Cap local recruitment per end [0, unlimited per end]
+  --recruit-keep-all           Disable the three-per-overlap-length recruitment limit
   --endmap-consensus-input stream|bam  Pipe Endmap SAM directly to refsort or retain a BAM checkpoint [stream]
-  --endmap-flanking-consensus   Carry consensus from flanking assemblies below k100 forward [default with Endmap extension]
-  --no-endmap-flanking-consensus  Limit Endmap consensus inputs to the extension phase
+  --endmap-flanking-consensus   Carry consensus from flanking assemblies below k100 forward [default]
+  --no-endmap-flanking-consensus  Disable these later flanking consensus rounds
+  --pooled-flanking-consensus  Add consensus from pooled contig ends to the first flanking graph [off]
+  --no-pooled-flanking-consensus  Disable the first pooled flanking consensus
   --no-debug-first-flanking-consensus  Skip first-round mapping when using Minimap2 consensus
   --no-local                   Disable read-based consensus and local assembly
 
@@ -241,8 +251,9 @@ Use --initial-k to override the preset's initial assembly k. Extension and
 flanking follow their own lists with adjacent steps of at most 40.
 Phase-specific options override the shared list for that phase.
 Each extension round builds an SdBG from the cut-out ends and local extensions.
-With paired-read FLASH exports, Endmap streams alignments through refsort to
-produce additional consensus extensions. BAM modes use bundled SAMtools by default.
+With paired-read FLASH exports, local recruitment streams alignments directly
+to consensus, retaining up to three reads per end and overlap length.
+BAM modes use bundled SAMtools by default.
 Flanking assembles the pooled contigs and uses read-local assembly between
 SdBG rounds. Flanking rounds above
 k100 also use iterative read edges.
@@ -259,6 +270,7 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
   Args pe1, pe2, pe12, se;
   bool preset_requested = false, shared_list_requested = false;
   bool initial_list_requested = false, extension_list_requested = false, flanking_list_requested = false;
+  bool consensus_mapper_requested = false, endmap_input_requested = false;
   for (int i = 1; i < argc; ++i) {
     std::string key = argv[i], attached;
     if (key.compare(0, 2, "--") == 0) {
@@ -373,10 +385,20 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
       opt.extension_consensus = opt.samtools_consensus = true;
     }
     else if (key == "--no-extension-consensus") opt.extension_consensus = false;
-    else if (key == "--extension-consensus-mapper") opt.extension_consensus_mapper = value();
-    else if (key == "--endmap-consensus-input") opt.endmap_consensus_input = value();
+    else if (key == "--extension-consensus-mapper") {
+      opt.extension_consensus_mapper = value();
+      consensus_mapper_requested = true;
+    }
+    else if (key == "--recruit-max-reads-per-end") opt.recruit_max_reads_per_end = integer(value());
+    else if (key == "--recruit-keep-all") opt.recruit_keep_all = true;
+    else if (key == "--endmap-consensus-input") {
+      opt.endmap_consensus_input = value();
+      endmap_input_requested = true;
+    }
     else if (key == "--endmap-flanking-consensus") opt.endmap_flanking_consensus = true;
     else if (key == "--no-endmap-flanking-consensus") opt.endmap_flanking_consensus = false;
+    else if (key == "--pooled-flanking-consensus") opt.pooled_flanking_consensus = true;
+    else if (key == "--no-pooled-flanking-consensus") opt.pooled_flanking_consensus = false;
     else if (key == "--samtools-consensus" || key == "--no-samtools-consensus") {
       opt.local_extension = opt.extension_consensus = false;
       opt.samtools_consensus = key == "--samtools-consensus";
@@ -421,6 +443,9 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
   if (!pe2.empty()) opt.pe2 = std::move(pe2);
   if (!pe12.empty()) opt.pe12 = std::move(pe12);
   if (!se.empty()) opt.se = std::move(se);
+  // Keep fresh commands that explicitly selected an Endmap input mode working.
+  if (endmap_input_requested && !consensus_mapper_requested && !opt.continue_mode)
+    opt.extension_consensus_mapper = "endmap";
   if (shared_list_requested || preset_requested) {
     opt.initial_k_list_set = initial_list_requested;
     opt.flanking_k_list_set = flanking_list_requested;
@@ -443,6 +468,12 @@ struct EarlyTerminate { int k; };
 
 class Driver {
   enum class Phase { InitialAssembly, Extension, Flanking };
+  enum class ConsensusMapper { Minimap2, Endmap, Local };
+  ConsensusMapper extension_mapper() const {
+    if (opt.extension_consensus_mapper == "endmap") return ConsensusMapper::Endmap;
+    if (opt.extension_consensus_mapper == "local") return ConsensusMapper::Local;
+    return ConsensusMapper::Minimap2;
+  }
   static bool local_assembly_round(Phase target_phase, int k) {
     return target_phase == Phase::Flanking && k > 100;
   }
@@ -462,10 +493,16 @@ class Driver {
   bool use_local_input(Phase target_phase, int k) const {
     return use_consensus(target_phase, k) || use_local_assembly(target_phase, k);
   }
-  bool use_endmap_flanking_consensus() const {
-    return opt.endmap_flanking_consensus && !opt.no_local && opt.local_extension && opt.extension_sdbg &&
-        opt.extension_consensus && opt.extension_consensus_mapper == "endmap" &&
+  bool can_stream_flanking_consensus() const {
+    return !opt.no_local && opt.local_extension && opt.extension_sdbg &&
+        opt.extension_consensus && extension_mapper() != ConsensusMapper::Minimap2 &&
         !opt.extension_k_list.empty() && opt.merge_pairs && (!opt.pe1.empty() || !opt.pe12.empty());
+  }
+  bool use_streaming_flanking_consensus() const {
+    return opt.endmap_flanking_consensus && can_stream_flanking_consensus();
+  }
+  bool use_pooled_flanking_consensus() const {
+    return opt.pooled_flanking_consensus && can_stream_flanking_consensus();
   }
   bool use_iterative_edges(Phase target_phase, int from, int to, bool seeding = false) {
     if (seeding && opt.local_extension && !opt.no_local) return false;
@@ -477,8 +514,9 @@ class Driver {
         ": iterate requires an increasing k step of at most 40");
     return false;
   }
-  std::string graph_checkpoint(std::string name, Phase target_phase, int k) const {
-    if (first_flanking_round(target_phase, k) && use_consensus(target_phase, k)) name += "-with-first-round-consensus";
+  std::string graph_checkpoint(std::string name, Phase target_phase, int k, bool pooled_consensus = false) const {
+    if (pooled_consensus) name += "-with-pooled-consensus";
+    else if (first_flanking_round(target_phase, k) && use_consensus(target_phase, k)) name += "-with-first-round-consensus";
     else if (opt.local_extension && use_local_assembly(target_phase, k)) name += "-with-local-assembly";
     else if (local_assembly_round(target_phase, k)) name += "-local-assembly-and-iterative";
     else if (first_flanking_round(target_phase, k)) name += "-without-consensus";
@@ -566,8 +604,10 @@ class Driver {
         (opt.pe1.empty() && opt.pe12.empty())) return;
     const bool initial_seed = !opt.initial_k_list.empty();
     const bool endmap = opt.local_extension && opt.extension_sdbg && opt.extension_consensus &&
-        opt.extension_consensus_mapper == "endmap";
-    const bool extension_consensus = (endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus) &&
+        extension_mapper() == ConsensusMapper::Endmap;
+    const bool recruit = opt.local_extension && opt.extension_sdbg && opt.extension_consensus &&
+        extension_mapper() == ConsensusMapper::Local;
+    const bool extension_consensus = !recruit && (endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus) &&
         (!opt.local_extension || opt.extension_consensus) &&
         opt.extension_k_list.size() > (initial_seed ? 0u : 1u);
     const auto first_flanking_transition = opt.flanking_k_list.begin() +
@@ -575,8 +615,9 @@ class Driver {
     const bool flanking_consensus = (opt.samtools_consensus &&
         std::any_of(first_flanking_transition, opt.flanking_k_list.end(),
             [&](int k) { return use_consensus(Phase::Flanking, k); })) ||
-        (use_endmap_flanking_consensus() && opt.endmap_consensus_input == "bam" &&
-         opt.flanking_k_list.size() > 1 && opt.flanking_k_list.front() < 100);
+        (endmap && opt.endmap_consensus_input == "bam" &&
+         (use_pooled_flanking_consensus() || (use_streaming_flanking_consensus() &&
+          opt.flanking_k_list.size() > 1 && opt.flanking_k_list.front() < 100)));
     if (!extension_consensus && !flanking_consensus) return;
     try {
       run("samtools", {"--version"}, [](const std::string &line) { std::cerr << line << '\n'; }, "/dev/null");
@@ -699,8 +740,11 @@ class Driver {
     if (opt.anchor_min_identity && (!opt.flanking_stitched_anchors || opt.anchor_graph_thread || opt.anchor_max_mismatches >= 0))
       throw Error("--anchor-min-identity requires raw --flanking-stitched-anchors without --anchor-max-mismatches");
     if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
-    if (opt.extension_consensus_mapper != "minimap2" && opt.extension_consensus_mapper != "endmap")
-      throw Error("--extension-consensus-mapper must be minimap2 or endmap");
+    if (opt.extension_consensus_mapper != "minimap2" && opt.extension_consensus_mapper != "endmap" &&
+        opt.extension_consensus_mapper != "local")
+      throw Error("--extension-consensus-mapper must be minimap2, endmap, or local");
+    if (opt.recruit_max_reads_per_end < 0)
+      throw Error("--recruit-max-reads-per-end must be nonnegative");
     if (opt.endmap_consensus_input != "stream" && opt.endmap_consensus_input != "bam")
       throw Error("--endmap-consensus-input must be stream or bam");
     if (opt.count_backend != "ggcat" && opt.count_backend != "legacy")
@@ -778,12 +822,14 @@ class Driver {
         (extension && changed({"flanking_consensus_only", "no_local", "local_extension",
                                 "extension_sdbg", "extension_consensus", "samtools_consensus"})) ||
         (extension && opt.extension_consensus && changed({"extension_consensus_mapper"})) ||
+        (extension && opt.extension_consensus && extension_mapper() == ConsensusMapper::Local &&
+         changed({"recruit_max_reads_per_end", "recruit_keep_all"})) ||
         (extension && opt.extension_consensus && opt.extension_consensus_mapper == "endmap" &&
          changed({"endmap_consensus_input"})))
       return Rebuild::Extension;
     if (flanking_schedule || anchor_options ||
         changed({"flanking_end_anchors", "flanking_stitched_anchors", "flanking_consensus_only", "no_local",
-                 "local_extension", "samtools_consensus", "endmap_flanking_consensus"}) ||
+                 "local_extension", "samtools_consensus", "endmap_flanking_consensus", "pooled_flanking_consensus"}) ||
         ((extension || initial) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
       return extension || initial ? Rebuild::Flanking : Rebuild::Assembly;
     return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
@@ -835,7 +881,10 @@ class Driver {
       previous.extension_sdbg = saved_run.value("extension_sdbg", !previous.local_extension);
       previous.extension_consensus = saved_run.value("extension_consensus", false);
       previous.extension_consensus_mapper = saved_run.value("extension_consensus_mapper", std::string("minimap2"));
+      previous.recruit_max_reads_per_end = saved_run.value("recruit_max_reads_per_end", 0);
+      previous.recruit_keep_all = saved_run.value("recruit_keep_all", false);
       previous.endmap_flanking_consensus = saved_run.value("endmap_flanking_consensus", false);
+      previous.pooled_flanking_consensus = saved_run.value("pooled_flanking_consensus", false);
       previous.samtools_consensus = saved_run.value("samtools_consensus", false);
       previous.endmap_consensus_input = saved_run.value("endmap_consensus_input",
           std::string(previous.samtools_consensus ? "bam" : "stream"));
@@ -1523,7 +1572,7 @@ class Driver {
       core(args, "Build graph for k = " + number(k));
     });
   }
-  void extract_ends(int k, const std::string &source, const std::string &output) {
+  void extract_ends(const std::string &label, const std::string &source, const std::string &output) {
     mkdirs(parent(output));
     enum Side : uint8_t { Whole, Start, End };
     struct Record {
@@ -1601,37 +1650,51 @@ class Driver {
         replace(temporary, output);
       } catch (...) { remove_file(temporary); throw; }
     }
-    log("Contig ends from k = " + number(k) + ": " + number(whole) + " whole, " + number(divided) + " split");
+    log("Contig ends from " + label + ": " + number(whole) + " whole, " + number(divided) + " split");
   }
   void consensus_local(int k, int to, const std::string &source, const std::string &reference,
-                       const std::string &output, const std::string &stage = "", bool endmap = false) {
+                       const std::string &output, const std::string &stage = "",
+                       ConsensusMapper mapper_kind = ConsensusMapper::Minimap2, bool pooled = false) {
     checkpoint(stage + "consensus-local-read-support-primary-580-all-flash-v10-k" + number(k) + "-k" + number(to),
                {output, output + ".info"}, [&]() {
-      log("Consensus local contigs for k = " + number(k) + " -> " + number(to));
+      const auto label = pooled ? std::string("pooled assemblies") : "k = " + number(k);
+      const auto target_ends = pooled ? std::string("pooled contig ends") : label + " contig ends";
+      log(pooled ? "Consensus local contigs from pooled assemblies for k = " + number(to) :
+                   "Consensus local contigs for k = " + number(k) + " -> " + number(to));
       std::string manifest = opt.out_dir + "/tmp/flash/assembly_inputs.json";
       if (!opt.merge_pairs || !exists(manifest)) {
         atomic_text(output, ""); atomic_text(output + ".info", "0 0\n");
         log("No FLASH assembly read libraries; write empty consensus local contigs"); return;
       }
       Args queries = read_json(manifest).get<Args>();
-      extract_ends(k, source, reference);
+      extract_ends(label, source, reference);
       if (queries.empty() || !size(reference)) { atomic_text(output, ""); atomic_text(output + ".info", "0 0\n"); return; }
       std::string mapping = parent(reference) + "/flank_mapping"; mkdirs(mapping);
+      const bool endmap = mapper_kind == ConsensusMapper::Endmap;
+      const bool recruit = mapper_kind == ConsensusMapper::Local;
       Args params{"-x", "sr", "-a", "-Y", "--secondary=no", "--frag=no", "--sam-outward-only",
                   "-t", number(opt.num_cpu_threads), "-I", "55G"};
       if (endmap) params = {"-t", number(opt.num_cpu_threads)};
+      if (recruit)
+        params = {"--recruit_sam", "-c", reference, "-l", lib(), "-t", number(opt.num_cpu_threads),
+                  "-o", mapping + "/recruit", "--max_reads_per_end", number(opt.recruit_max_reads_per_end)};
+      if (recruit && opt.recruit_keep_all) params.push_back("--recruit_keep_all");
       Json configuration{{"version", MM_VERSION}, {"parameters", params}, {"reference", signature(reference)},
                          {"reference_order", "sequence-end-header-v1"}};
       if (endmap) configuration["version"] = kEndmapVersion;
+      if (recruit) {
+        configuration["version"] = "local-recruitment-v1";
+        configuration["packed_reads"] = signature(lib() + ".bin");
+      }
       configuration["queries"] = Json::array();
       for (const auto &query : queries) configuration["queries"].push_back(signature(query));
-      const bool use_bam = endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus;
-      const bool stream = endmap && !use_bam;
+      const bool use_bam = !recruit && (endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus);
+      const bool stream = recruit || (endmap && !use_bam);
       const auto raw = mapping + (use_bam ? "/reads.bam" : "/reads.sam");
       const auto compression_threads = number(std::min(7, opt.num_cpu_threads - 1));
-      const auto map_message = "Map assembly reads to k = " + number(k) + " contig ends (" +
+      const auto map_message = "Map assembly reads to " + target_ends + " (" +
           number(queries.size()) + " read libraries, one index)";
-      Args mapper{endmap ? "endmap" : "minimap2"};
+      Args mapper{recruit ? "local" : endmap ? "endmap" : "minimap2"};
       mapper.insert(mapper.end(), params.begin(), params.end());
       auto alignment = raw;
       if (!stream) {
@@ -1701,11 +1764,13 @@ class Driver {
                 reference, extended + ".tmp", stats + ".tmp", alignment};
       std::vector<Args> input_commands;
       if (stream) {
-        log(map_message);
+        log(recruit ? "Recruit packed reads to " + target_ends : map_message);
         Args command{executable, "--core"};
         command.insert(command.end(), mapper.begin(), mapper.end());
-        command.push_back(reference);
-        command.insert(command.end(), queries.begin(), queries.end());
+        if (!recruit) {
+          command.push_back(reference);
+          command.insert(command.end(), queries.begin(), queries.end());
+        }
         input_commands.push_back(std::move(command));
       } else if (use_bam) {
         Args decode{"view", "-@", compression_threads};
@@ -1722,13 +1787,14 @@ class Driver {
         args.back() = "-";
       }
       try {
-        core(args, "Build outward contig-end consensus at k = " + number(k), true, "", input_commands);
+        core(args, pooled ? "Build outward consensus from pooled contig ends for k = " + number(to) :
+                           "Build outward contig-end consensus at k = " + number(k), true, "", input_commands);
         replace(extended + ".tmp", extended); replace(extended + ".tmp.info", extended + ".info"); replace(stats + ".tmp", stats);
       } catch (...) { remove_file(extended + ".tmp"); remove_file(extended + ".tmp.info"); remove_file(stats + ".tmp"); throw; }
       Json consensus{{"algorithm", "outward-plurality-read-support-primary-580-all-flash-v10"},
                      {"reference", signature(reference)}};
       if (stream) {
-        consensus["input_mode"] = "reference-grouped-stream";
+        consensus["input_mode"] = recruit ? "reference-grouped-local-recruitment" : "reference-grouped-stream";
         consensus["mapping"] = configuration;
       } else {
         consensus["alignments"] = Json::array({signature(alignment)});
@@ -1772,12 +1838,12 @@ class Driver {
     assemble_local(from, to, reference, output, true);
   }
   std::string cut_out_consensus(int from, int to, const std::string &source,
-                                const std::string &stage, bool endmap) {
+                                const std::string &stage, ConsensusMapper mapper, bool pooled = false) {
     const auto directory = parent(ends(to)) + "/" + stage + "-consensus";
     mkdirs(directory);
     const auto output = directory + "/extensions.fa";
-    consensus_local(from, to, source, directory + "/k" + number(from) + ".contig_ends.fa",
-                    output, stage + "-", endmap);
+    const auto reference = directory + "/" + (pooled ? "pooled" : "k" + number(from)) + ".contig_ends.fa";
+    consensus_local(from, to, source, reference, output, stage + "-", mapper, pooled);
     return output;
   }
   void seed(int source_k, const std::string &source) {
@@ -1818,6 +1884,8 @@ class Driver {
   void cut_out_transition(int from, int to, const std::string &source, bool seeding,
                           Args &earlier_assemblies, CutOutStage stage) {
     const bool follow_pool = stage == CutOutStage::Whole;
+    const bool pooled_consensus = stage == CutOutStage::Pool && seeding &&
+        first_flanking_round(assembly_phase, to) && use_pooled_flanking_consensus();
     const bool with_local = use_local_input(assembly_phase, to);
     const bool local_ends = assembly_phase == Phase::Extension && opt.local_extension &&
                             opt.extension_sdbg && !opt.no_local;
@@ -1836,6 +1904,8 @@ class Driver {
         local_input = combined + ".local.fa";
         prepare_local(assembly_phase, from, to, backbone, ends(to), local_input, "cut-out-pool-");
       }
+      if (pooled_consensus)
+        consensus_input = cut_out_consensus(from, to, backbone, "pooled-flanking", extension_mapper(), true);
     } else if (follow_pool) {
       backbone = original;
       if (with_local) {
@@ -1847,7 +1917,7 @@ class Driver {
         local_input = source + ".local.fa";
         extend_contig_ends(from, to, original, local_input);
         if (opt.extension_consensus)
-          consensus_input = cut_out_consensus(from, to, original, "extension", opt.extension_consensus_mapper == "endmap");
+          consensus_input = cut_out_consensus(from, to, original, "extension", extension_mapper());
       } else if (with_local) {
         local_input = source + ".local.fa";
         const auto k = "k" + number(from);
@@ -1865,8 +1935,8 @@ class Driver {
       earlier_assemblies.push_back(original);
     }
 
-    if (follow_pool && from < 100 && use_endmap_flanking_consensus())
-      consensus_input = cut_out_consensus(from, to, original, "flanking", true);
+    if (follow_pool && from < 100 && use_streaming_flanking_consensus())
+      consensus_input = cut_out_consensus(from, to, original, "flanking", extension_mapper());
 
     const bool with_iterative_edges = use_iterative_edges(assembly_phase, from, to, seeding);
     if (with_iterative_edges)
@@ -1874,8 +1944,8 @@ class Driver {
     auto key = (local_ends ? (!consensus_input.empty() ? "cut-out-local-and-consensus-extension-graph-" :
                                                        "cut-out-local-extension-graph-") :
                             follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
-    if (!local_ends && !consensus_input.empty()) key += "-with-endmap-consensus";
-    checkpoint(graph_checkpoint(key, assembly_phase, to), {output + ".sdbg_info"}, [&]() {
+    if (follow_pool && !consensus_input.empty()) key += "-with-endmap-consensus";
+    checkpoint(graph_checkpoint(key, assembly_phase, to, pooled_consensus), {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"};
       auto common = graph_options(to, output, from);
       args.insert(args.end(), common.begin(), common.end());
@@ -2086,11 +2156,16 @@ class Driver {
     if (opt.extension_consensus && !opt.no_local && !opt.extension_k_list.empty()) {
       if (opt.extension_consensus_mapper == "endmap")
         log("Add Endmap consensus using " + opt.endmap_consensus_input + " input to refsort");
+      else if (extension_mapper() == ConsensusMapper::Local)
+        log("Add consensus from locally recruited reads to extension graphs");
       else
         log("Add Minimap2 consensus to extension graphs");
     }
-    if (use_endmap_flanking_consensus())
-      log("Add Endmap consensus after flanking assemblies below k100");
+    const auto streamed_mapper = extension_mapper() == ConsensusMapper::Local ? "local recruitment" : "Endmap";
+    if (use_pooled_flanking_consensus())
+      log(std::string("Add ") + streamed_mapper + " consensus before the first pooled flanking graph");
+    if (use_streaming_flanking_consensus())
+      log(std::string("Add ") + streamed_mapper + " consensus after flanking assemblies below k100");
     if (opt.flanking_consensus_only) {
       if (opt.local_extension)
         log("Skip iterative read edges through flanking k = 100");

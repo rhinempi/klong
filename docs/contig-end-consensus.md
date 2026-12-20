@@ -1,17 +1,21 @@
 # Contig-End Mapping and Consensus
 
 The native workflow handles mapping, consensus, and checkpoints in C++.
-New paired-read runs use Endmap and streamed consensus alongside streaming
-local assembly in the extension graphs. Endmap reads the paired-read FLASH
-exports. The first flanking graph uses the pooled initial and extension
-assembly contigs. Flanking assemblies below k100 generate Endmap consensus for the next
-graph when there is a following round. Use `--no-endmap-flanking-consensus`
-to limit consensus inputs to extension or `--no-extension-consensus` to run
+New paired-read runs use local read recruitment and streamed consensus
+alongside streaming local assembly in the extension graphs. Recruitment uses
+the packed paired-read FLASH exports. The first flanking graph uses the pooled
+initial and extension contigs. With `--pooled-flanking-consensus`, Klong extracts
+ends from that pool and adds their consensus extensions to the first graph.
+This option is off by default. Flanking assemblies below k100
+generate consensus for the next graph when there is a following round.
+Use `--no-endmap-flanking-consensus`
+to skip these later flanking rounds or `--no-extension-consensus` to run
 extension with streaming local assembly and SdBG alone.
 
 ## Strict contig-end mapping
 
-Endmap is the default ungapped mapper for the extension consensus rounds. It accepts outward
+Select `--extension-consensus-mapper endmap` for strict ungapped mapping.
+Endmap accepts outward
 overlaps of at least 20 bases by default. The substitution limits are zero
 through 39 aligned bases, one at 40–78 bases, two at 79–117 bases, and three
 from 118 bases onward.
@@ -32,6 +36,25 @@ candidate set before the mapper verifies the overlap. It packs reference
 bases and maps bounded read batches in parallel. `--targets FILE` writes the
 dictionary of mapped reference names and lengths separately from the SAM so
 the extension workflow can hand a compact dictionary to samtools.
+
+## Consensus from local read recruitment
+
+The default `--extension-consensus-mapper local` recruits from the packed
+FLASH read library with the local assembly mapper. Placements need an outward,
+one-sided overlap and can contribute votes directly to the existing consensus
+caller. Candidate partitions emit records in reference order, so this mode
+can pipe them directly to consensus. It uses the local mapper's 31-base seeds,
+minimum clipped overlap of 75 bases, and similarity threshold of 0.8.
+
+Recruitment retains up to three reads per end and overlap length. Use
+`--recruit-max-reads-per-end 3` to additionally cap the total at three per
+end, preferring longer overlaps. The default value of zero applies the
+per-position limit alone. This option selects the source of consensus reads
+for extension and qualifying flanking rounds.
+
+Use `--recruit-keep-all` to remove the per-overlap-length limit. With
+`--recruit-max-reads-per-end 0`, all qualifying outward placements contribute
+to consensus. Excess buffered placements spill to disk by contig partition.
 
 ## Minimap2 contig-end mapping
 
@@ -131,7 +154,8 @@ alignments. Consensus reads the original FASTA alongside the grouped
 alignments and releases each reference's vote arrays after writing its
 consensus. The statistics include every FASTA reference.
 
-Use `--endmap-consensus-input bam` to stage the filtered SAM and write a
+On a fresh run, `--endmap-consensus-input` selects Endmap unless a mapper is
+explicitly selected. Use `--endmap-consensus-input bam` to stage the filtered SAM and write a
 compressed `reads.bam` with a dictionary of the references with hits. SAMtools
 decodes the BAM with `view -h` into `refsort`, which pipes the grouped SAM into
 consensus. The BAM and mapping manifest can be reused on `--continue`.

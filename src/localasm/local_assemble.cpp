@@ -5,6 +5,7 @@
 #include <cerrno>
 #include <exception>
 #include <fcntl.h>
+#include <iostream>
 #include <limits>
 #include <stdexcept>
 #include <unistd.h>
@@ -147,7 +148,7 @@ int32_t LocalRange(const SequenceLib &lib, const TInsertSize &insert_size) {
 void MapReadBatch(const HashMapper &mapper, const SeqPackage &batch,
                   const std::vector<uint64_t> &offsets, size_t first_read,
                   bool paired, int32_t local_range, MappingResultCollector &collector,
-                  size_t &num_mapped, size_t &num_added) {
+                  size_t &num_mapped, size_t &num_added, bool recruit_sam) {
   size_t mapped = 0, added = 0;
   const size_t stride = paired ? 2 : 1;
 #pragma omp parallel for reduction(+ : mapped, added)
@@ -169,9 +170,13 @@ void MapReadBatch(const HashMapper &mapper, const SeqPackage &batch,
       ++mapped;
       auto contig_len = mapper.refseq().GetSeqView(rec1.contig_id).length();
       const auto outward_ends = mapper.outward_ends(rec1.contig_id);
-      added += collector.AddSingle(rec1, contig_len, seq1.length(),
-                                   local_range, offsets[i], outward_ends);
-      if (paired) {
+      if (recruit_sam) {
+        added += collector.AddOutward(rec1, contig_len, seq1.length(), offsets[i], outward_ends);
+      } else {
+        added += collector.AddSingle(rec1, contig_len, seq1.length(),
+                                     local_range, offsets[i], outward_ends);
+      }
+      if (paired && !recruit_sam) {
         added += collector.AddMate(rec1, rec2, contig_len, rec2.query_id,
                                    local_range, offsets[i + 1], outward_ends);
       }
@@ -180,9 +185,13 @@ void MapReadBatch(const HashMapper &mapper, const SeqPackage &batch,
       ++mapped;
       auto contig_len = mapper.refseq().GetSeqView(rec2.contig_id).length();
       const auto outward_ends = mapper.outward_ends(rec2.contig_id);
-      added += collector.AddSingle(rec2, contig_len, len2, local_range, offsets[i + 1], outward_ends);
-      added += collector.AddMate(rec2, rec1, contig_len, rec1.query_id,
-                                 local_range, offsets[i], outward_ends);
+      if (recruit_sam) {
+        added += collector.AddOutward(rec2, contig_len, len2, offsets[i + 1], outward_ends);
+      } else {
+        added += collector.AddSingle(rec2, contig_len, len2, local_range, offsets[i + 1], outward_ends);
+        added += collector.AddMate(rec2, rec1, contig_len, rec1.query_id,
+                                   local_range, offsets[i], outward_ends);
+      }
     }
   }
   num_mapped += mapped;
@@ -242,6 +251,71 @@ class PackedReads {
 
   int fd_;
 };
+
+void WriteRecruitedSam(const LocalAsmOption &opt, const HashMapper &mapper,
+                       const PackedReads &packed_reads, MappingResultCollector &collector) {
+  FastxReader reference(opt.contig_file);
+  std::ios::sync_with_stdio(false);
+  std::cout << "@HD\tVN:1.6\tSO:unsorted\n";
+  size_t emitted = 0;
+  for (size_t partition = 0; partition < collector.partition_count(); ++partition) {
+    auto ends = collector.TakePartition(partition, 0);
+    std::vector<std::string> names(ends.size() / 2), sam(names.size());
+    const auto first_id = partition * MappingResultCollector::kContigsPerPartition;
+    for (auto &name : names) {
+      auto record = reference.ReadNext();
+      if (!record) throw std::runtime_error("Incomplete consensus reference");
+      name.assign(record->name.s, record->name.l);
+    }
+
+    std::exception_ptr failure;
+#pragma omp parallel for reduction(+ : emitted) schedule(dynamic, 8)
+    for (size_t i = 0; i < names.size(); ++i) {
+      try {
+        Sequence read;
+        const auto length = mapper.refseq().GetSeqView(first_id + i).length();
+        for (size_t side = 0; side < 2; ++side) {
+          auto &candidates = ends[i * 2 + side];
+          const auto count = opt.max_reads_per_end ?
+              std::min<size_t>(candidates.size(), opt.max_reads_per_end) : candidates.size();
+          // Prefer the longest overlap, then the original recruitment rank.
+          if (!opt.recruit_keep_all || count < candidates.size()) {
+            std::partial_sort(candidates.begin(), candidates.begin() + count, candidates.end(),
+                              [](const MappingResultCollector::Candidate &a,
+                                 const MappingResultCollector::Candidate &b) {
+              return a.overlap() != b.overlap() ? a.overlap() > b.overlap() : a.rank < b.rank;
+            });
+          }
+          for (size_t j = 0; j < count; ++j) {
+            const auto &candidate = candidates[j];
+            packed_reads.Get(candidate.read_offset, read);
+            if (candidate.reverse()) read.ReverseComplement();
+            const auto overlap = candidate.overlap();
+            const auto clip = std::to_string(read.size() - overlap) + 'S';
+            const auto match = std::to_string(overlap) + 'M';
+            const auto cigar = side == 0 ? clip + match : match + clip;
+            const auto position = side == 0 ? 1 : length - overlap + 1;
+            sam[i] += std::to_string(candidate.read_offset) + (candidate.reverse() ? "\t16\t" : "\t0\t") +
+                      names[i] + '\t' + std::to_string(position) + "\t255\t" + cigar +
+                      "\t*\t0\t0\t" + read.str() + "\t*\n";
+          }
+          emitted += count;
+        }
+      } catch (...) {
+#pragma omp critical(recruitment_read_error)
+        {
+          if (!failure) failure = std::current_exception();
+        }
+      }
+    }
+    if (failure) std::rethrow_exception(failure);
+    for (const auto &records : sam) std::cout << records;
+    if (!std::cout) throw std::runtime_error("Cannot write recruited alignments");
+  }
+  std::cout.flush();
+  if (!std::cout) throw std::runtime_error("Cannot flush recruited alignments");
+  xinfo("Recruited consensus alignments: {}\n", emitted);
+}
 
 std::string OutwardExtension(Sequence &contig, const std::string &anchor, bool extend_right) {
   for (int orientation = 0; orientation < 2; ++orientation) {
@@ -352,7 +426,7 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
   timer.start();
   HashMapper mapper;
   mapper.LoadAndBuild(opt.contig_file, opt.min_contig_len, opt.seed_kmer,
-                      opt.sparsity, opt.extend_ends);
+                      opt.sparsity, opt.extend_ends, opt.recruit_sam);
   mapper.SetMappingThreshold(opt.min_mapping_len, opt.similarity);
   timer.stop();
   xinfo("Hash mapper construction time elapsed: {}\n", timer.elapsed());
@@ -363,7 +437,8 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
 
   SequenceLibCollection libraries(opt.lib_file_prefix);
   libraries.ReadMetadata();
-  MappingResultCollector collector(mapper.refseq().seq_count(), opt.output_file);
+  MappingResultCollector collector(mapper.refseq().seq_count(), opt.output_file,
+                                   MappingResultCollector::kBufferedGroups, opt.recruit_keep_all);
   const auto reads_path = opt.lib_file_prefix + ".bin";
   unsigned max_read_length = 0;
   int32_t max_local_range = 0;
@@ -379,8 +454,8 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
     timer.start();
     for (size_t lib_id = 0; lib_id < libraries.size(); ++lib_id) {
       const auto &lib = libraries.GetLib(lib_id);
-      const auto insert_size = EstimateInsertSize(mapper, lib, reader, batch);
-      if (lib.IsPaired()) {
+      const auto insert_size = opt.recruit_sam ? TInsertSize{} : EstimateInsertSize(mapper, lib, reader, batch);
+      if (lib.IsPaired() && !opt.recruit_sam) {
         xinfo("Lib {}, insert size: {.2} sd: {.2}\n",
               lib_id, insert_size.first, insert_size.second);
       }
@@ -397,13 +472,13 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
         }
         max_read_length = std::max(max_read_length, batch.max_length());
         MapReadBatch(mapper, batch, offsets, first_read, lib.IsPaired(),
-                     local_range, collector, mapped, added);
+                     local_range, collector, mapped, added, opt.recruit_sam);
         collector.SpillFullPartitions();
         processed += count;
         first_read += count;
       }
-      xinfo("Lib {}: total {} reads, aligned {}, added {} reads to local assembly\n",
-            lib_id, lib.seq_count(), mapped, added);
+      xinfo("Lib {}: total {} reads, aligned {}, added {} reads to {}\n",
+            lib_id, lib.seq_count(), mapped, added, opt.recruit_sam ? "consensus" : "local assembly");
     }
     if (reader.ReadBatch(&batch, 1, 1) != 0) {
       throw std::runtime_error("Extra records in packed read library");
@@ -416,6 +491,12 @@ void RunLocalAssembly(const LocalAsmOption &opt) {
   timer.reset();
   timer.start();
   const PackedReads packed_reads(reads_path);
+  if (opt.recruit_sam) {
+    WriteRecruitedSam(opt, mapper, packed_reads, collector);
+    timer.stop();
+    xinfo("Recruited alignment output time elapsed: {}\n", timer.elapsed());
+    return;
+  }
   AssembleAndOutput(mapper, packed_reads, collector, max_local_range,
                     max_read_length, opt);
   timer.stop();

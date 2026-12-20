@@ -25,24 +25,25 @@ cmake --build . -- -j4
 Normal builds are dynamically linked against standard C/C++ runtime, OpenMP,
 zlib, and bzip2 libraries. `STATIC_BUILD=ON` retains the static-link option for
 the C++ executable where static dependency libraries are available.
-The default extension workflow combines streaming local assembly with Endmap
-and consensus. Endmap maps the merged and unmerged FLASH exports from paired
-libraries and pipes SAM through `refsort` into consensus. Flanking carries
-forward Endmap consensus from flanking assemblies below k100. Use
+The default extension workflow combines streaming local assembly with local
+read recruitment and consensus. Recruitment reads the packed FLASH exports,
+keeps up to three reads per end and overlap length, and streams grouped
+alignments directly into consensus. Flanking carries forward consensus from
+flanking assemblies below k100. Select `--extension-consensus-mapper endmap`
+to use Endmap with `refsort`. Use
 `--endmap-consensus-input bam` to save a BAM checkpoint with bundled SAMtools
 before decoding it through `refsort`. `--keep-tmp-files` keeps the checkpoint
 after assembly completes.
-`--no-endmap-flanking-consensus` limits these inputs to
-extension. `--no-extension-consensus` selects streaming local assembly and
+`--no-endmap-flanking-consensus` skips consensus after low-k flanking
+assemblies. `--no-extension-consensus` selects streaming local assembly and
 SdBG during extension. Changing the extension consensus input mode or mapper
 on `--continue` rebuilds the extension and flanking stages and reuses the initial assembly.
 
 Select `--extension-consensus-mapper minimap2` to use Minimap2 with
 extension-only coordinate-sorted BAM consensus. On a continued run, use
-`--extension-consensus --extension-consensus-mapper endmap --endmap-flanking-consensus --endmap-consensus-input stream`
-to enable the current default workflow explicitly. See
-[strict contig-end mapping](contig-end-consensus.md#strict-contig-end-mapping)
-for the overlap rules and standalone command.
+`--extension-consensus --extension-consensus-mapper local --endmap-flanking-consensus`
+to enable the current default workflow explicitly. For Endmap's overlap rules
+and standalone command, see [strict contig-end mapping](contig-end-consensus.md#strict-contig-end-mapping).
 
 `--samtools-consensus` selects Minimap2 and reference-sorted BAM
 consensus. `--no-samtools-consensus` selects Minimap2
@@ -185,7 +186,8 @@ consensus extensions generated from the same source assembly using the FLASH
 read exports. Extension consensus is enabled by default. The resulting
 contigs seed the next extension round. The first flanking graph uses the
 pooled `.contigs.fa` files from the initial and extension SdBG assemblies.
-The extension assemblies already reflect their local and consensus inputs.
+Enable `--pooled-flanking-consensus` to add consensus extensions built from
+their pooled ends at the first flanking k. The default is off.
 Between flanking SdBG rounds, Klong runs streaming
 local assembly. Flanking targets above k100 also receive iterative read edges.
 Final contigs are filtered and merged in C++ without shell pipelines.
@@ -194,10 +196,10 @@ The default `--endmap-flanking-consensus` generates consensus after each flankin
 assembly below k100 that has a following round. It maps reads to cut-outs
 from that assembly's ends and passes the consensus extensions to the next SdBG
 alongside the local assembly candidates. For preset 2, consensus from the
-assembled k81 contigs feeds k101. The option uses the cut-out extension
-workflow with Endmap and sorted BAM. On continuation, changing the option
-invalidates the flanking and final checkpoints. Runs whose first flanking graph
-included an extra initial consensus input rebuild flanking on continuation.
+assembled k81 contigs feeds k101. This option applies to local recruitment
+and Endmap. Changing either flanking consensus setting on continuation
+invalidates the flanking and final checkpoints and reuses earlier stages
+when their checkpoints are available.
 
 The optional Minimap2 workflow supplies consensus extensions through k100.
 When using that workflow, pass

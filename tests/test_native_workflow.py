@@ -112,9 +112,75 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('--endmap-consensus-input stream', result.stderr)
         self.assertFalse((output / 'tmp/flash').exists())
 
-    def test_default_endmap_streams_consensus_for_extension_and_low_k_flanking(self):
+    def test_default_local_recruitment_streams_three_reads_per_overlap_length(self):
+        output = self.root / 'default local recruitment'
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
+                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
+        options = json.loads((output / 'options.json').read_text())
+        self.assertEqual(options['extension_consensus_mapper'], 'local')
+        self.assertFalse(options['recruit_keep_all'])
+        self.assertEqual(options['recruit_max_reads_per_end'], 0)
+        self.assertFalse(options['pooled_flanking_consensus'])
+        log = (output / 'log').read_text()
+        self.assertEqual(re.findall(r'Recruit packed reads to k = (\d+)', log), ['61', '21', '31', '81'])
+        self.assertNotIn('Recruit packed reads to pooled contig ends', log)
+        self.assertNotIn('"--core","refsort"', log)
+        pooled_stage = output / 'tmp/flanking/k81/pooled-flanking-consensus'
+        self.assertFalse(pooled_stage.exists())
+        stages = (output / 'tmp/extension').glob('k*/extension-consensus/flank_mapping/consensus.json')
+        manifests = list(stages) + [output / 'tmp/flanking/k101/flanking-consensus/flank_mapping/consensus.json']
+        self.assertEqual(len(manifests), 4)
+        for path in manifests:
+            manifest = json.loads(path.read_text())
+            self.assertEqual(manifest['input_mode'], 'reference-grouped-local-recruitment')
+            params = manifest['mapping']['parameters']
+            self.assertEqual(params[params.index('--max_reads_per_end') + 1], '0')
+            self.assertNotIn('--recruit_keep_all', params)
+
+        # A run created before the option was added continues with the stage off.
+        options.pop('pooled_flanking_consensus')
+        (output / 'options.json').write_text(json.dumps(options))
+        self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
+        result = self.invoke(['--continue', '--pooled-flanking-consensus',
+                              '--no-endmap-flanking-consensus', '-o', output])
+        self.assertIn('Reuse native checkpoint: extension/assemble-k41', result.stderr)
+        self.assertIn('Recruit packed reads to pooled contig ends', result.stderr)
+        self.assertNotIn('Recruit packed reads to k = 61', result.stderr)
+        self.assertNotIn('Recruit packed reads to k = 81 contig ends', result.stderr)
+        self.assertLess(result.stderr.index('Recruit packed reads to pooled contig ends'),
+                        result.stderr.index('Build cut-out flanking graph for k = 81'))
+        self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
+
+        pool = output / 'intermediate_contigs/flanking/k81.last-assembly.contigs.fa'
+        expected_ends = {}
+        for header, sequence in fasta(pool).items():
+            name = header.split()[0]
+            if len(sequence) < 580:
+                expected_ends[name] = sequence
+            else:
+                expected_ends[name + '|start'] = sequence[:290]
+                expected_ends[name + '|end'] = sequence[-290:]
+        self.assertEqual({header.split()[0]: seq for header, seq in
+                          fasta(pooled_stage / 'pooled.contig_ends.fa').items()}, expected_ends)
+        self.assertTrue(any(name.startswith('>prior_1|') for name in expected_ends))
+        pooled_log = (output / 'log').read_text()[len(log):]
+        graph_commands = [json.loads(line[line.index('["--core"'):]) for line in pooled_log.splitlines()
+                          if '["--core","seq2sdbg"' in line]
+        graph = next(args for args in graph_commands if args[args.index('-k') + 1] == '81')
+        self.assertEqual(graph[graph.index('--contig') + 1], str(pool))
+        self.assertEqual(graph[graph.index('--addi_contig') + 1], str(pooled_stage / 'extensions.fa'))
+        resumed = self.invoke(['--continue', '--no-pooled-flanking-consensus',
+                               '--endmap-flanking-consensus', '-o', output])
+        self.assertIn('Reuse native checkpoint: extension/assemble-k41', resumed.stderr)
+        self.assertNotIn('Recruit packed reads to pooled contig ends', resumed.stderr)
+        self.assertIn('Build cut-out flanking graph for k = 81', resumed.stderr)
+        self.assertIn('Recruit packed reads to k = 81 contig ends', resumed.stderr)
+        self.assertFalse(json.loads((output / 'options.json').read_text())['pooled_flanking_consensus'])
+
+    def test_endmap_streams_consensus_for_extension_and_low_k_flanking(self):
         output = self.root / 'extension consensus'
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
+                     '--endmap-consensus-input', 'stream', '--pooled-flanking-consensus',
                      '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
         options = json.loads((output / 'options.json').read_text())
         self.assertTrue(options['local_extension'] and options['extension_consensus'])
@@ -123,14 +189,15 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(options['endmap_consensus_input'], 'stream')
         log = (output / 'log').read_text()
         self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', log), ['61', '21', '31', '81'])
-        self.assertEqual(log.count('End mapper index:'), 4)
-        self.assertEqual(log.count('"--core","refsort"'), 4)
+        self.assertIn('Map assembly reads to pooled contig ends', log)
+        self.assertEqual(log.count('End mapper index:'), 5)
+        self.assertEqual(log.count('"--core","refsort"'), 5)
         self.assertNotIn('["--core","minimap2"', log)
         self.assertEqual(re.findall(r'Local assembly for extension k = (\d+)', log), ['21', '31', '41'])
         commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
                     if '["--core","seq2sdbg"' in line]
         with_consensus = [args for args in commands if '--addi_contig' in args]
-        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '101'])
+        self.assertEqual([args[args.index('-k') + 1] for args in with_consensus], ['21', '31', '41', '81', '101'])
         for k, args in zip((21, 31, 41), with_consensus):
             stage = output / f'tmp/extension/k{k}/extension-consensus'
             self.assertEqual(args[args.index('--addi_contig') + 1], str(stage / 'extensions.fa'))
@@ -142,7 +209,8 @@ class NativeWorkflowTest(unittest.TestCase):
         k81 = next(args for args in commands if args[args.index('-k') + 1] == '81')
         pool = output / 'intermediate_contigs/flanking/k81.last-assembly.contigs.fa'
         self.assertEqual(k81[k81.index('--contig') + 1], str(pool))
-        self.assertNotIn('--addi_contig', k81)
+        self.assertEqual(k81[k81.index('--addi_contig') + 1],
+                         str(output / 'tmp/flanking/k81/pooled-flanking-consensus/extensions.fa'))
         self.assertNotIn('--local_contig', k81)
         contigs = output / 'intermediate_contigs'
         expected_pool = list(fasta(contigs / 'k61.contigs.fa').values())
@@ -158,12 +226,12 @@ class NativeWorkflowTest(unittest.TestCase):
         checkpoint_path = output / 'checkpoints.native.json'
         checkpoints = json.loads(checkpoint_path.read_text())
         pooled = 'flanking/cut-out-graph-k41-to-k81'
-        pool_only = pooled + '-without-consensus'
+        pooled_consensus = pooled + '-with-pooled-consensus'
         options_path = output / 'options.json'
         for suffix, has_marker in (('-with-initial-endmap-consensus', True), ('-with-endmap-consensus', False)):
             with self.subTest(previous_pool=suffix):
                 previous_pool = pooled + suffix + '-without-consensus'
-                checkpoints[previous_pool] = checkpoints.pop(pool_only)
+                checkpoints[previous_pool] = checkpoints.pop(pooled_consensus)
                 checkpoint_path.write_text(json.dumps(checkpoints))
                 if has_marker:
                     options = json.loads(options_path.read_text())
@@ -175,7 +243,7 @@ class NativeWorkflowTest(unittest.TestCase):
                 self.assertNotIn('Map assembly reads to k = 61', migrated_pool.stderr)
                 checkpoints = json.loads(checkpoint_path.read_text())
                 self.assertNotIn(previous_pool, checkpoints)
-                self.assertIn(pool_only, checkpoints)
+                self.assertIn(pooled_consensus, checkpoints)
                 self.assertNotIn('initial_endmap_flanking_input', json.loads(options_path.read_text()))
         self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
         options = json.loads(options_path.read_text())
@@ -183,7 +251,7 @@ class NativeWorkflowTest(unittest.TestCase):
         options_path.write_text(json.dumps(options))
         migrated = self.invoke(['--continue', '-o', output])
         self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', migrated.stderr)
-        self.assertEqual(migrated.stderr.count('End mapper index:'), 4)
+        self.assertEqual(migrated.stderr.count('End mapper index:'), 5)
         if self.bundled_samtools or shutil.which('samtools'):
             minimap = self.invoke(['--continue', '--extension-consensus-mapper', 'minimap2', '-o', output],
                                   env=self.samtools_environment())
@@ -197,11 +265,14 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_endmap_flanking_consensus_maps_low_k_sources_after_pooling(self):
         output = self.root / 'Endmap flanking consensus'
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '2', '--flanking-k-list', '81,91,101,121',
+                     '--extension-consensus-mapper', 'endmap',
                      '--no-endmap-flanking-consensus', '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
         log_path = output / 'log'
         previous_log = log_path.read_text()
+        self.assertNotIn('Map assembly reads to pooled contig ends', previous_log)
         result = self.invoke(['--continue', '--endmap-flanking-consensus', '-o', output])
         self.assertIn('Reuse native checkpoint: extension/assemble-k41', result.stderr)
+        self.assertNotIn('Map assembly reads to pooled contig ends', result.stderr)
         self.assertEqual(re.findall(r'Map assembly reads to k = (\d+)', result.stderr), ['81', '91'])
         self.assertEqual(re.findall(r'Local assembly for flanking k = (\d+)', result.stderr), ['91', '101', '121'])
         log = log_path.read_text()[len(previous_log):]
@@ -224,6 +295,7 @@ class NativeWorkflowTest(unittest.TestCase):
         env = self.samtools_environment()
         output = self.root / 'Endmap BAM checkpoint'
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '2', '--extension-k-list', '21',
+                     '--extension-consensus-mapper', 'endmap',
                      '--flanking-k-list', '81,101', '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
         stage = output / 'tmp/extension/k21/extension-consensus'
         mapping = stage / 'flank_mapping'

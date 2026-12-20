@@ -47,7 +47,8 @@ class HashMapper {
   using TMapper = phmap::flat_hash_map<TKmer, uint64_t, KmerHash>;
 
   void LoadAndBuild(const std::string &contig_file, int32_t min_len,
-                    int32_t seed_kmer_size, int32_t sparsity, bool extend_ends = false);
+                    int32_t seed_kmer_size, int32_t sparsity, bool extend_ends = false,
+                    bool consensus_ends = false);
 
   void SetMappingThreshold(int32_t mapping_len, double similarity) {
     min_mapped_len_ = mapping_len;
