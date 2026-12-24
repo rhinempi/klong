@@ -18,7 +18,10 @@ option(BUNDLED_SAMTOOLS "Build and link SAMtools into klong" ON)
 
 include_directories(src)
 FILE(GLOB_RECURSE ASMBL_SOURCE "src/assembly/*.cpp")
-FILE(GLOB_RECURSE LCASM_SOURCE "src/localasm/*.cpp")
+set(LCASM_SOURCE
+    src/localasm/end_walk.cpp
+    src/localasm/hash_mapper.cpp
+    src/localasm/local_assemble.cpp)
 FILE(GLOB_RECURSE IDBA_SOURCE "src/idba/*.cpp")
 FILE(GLOB_RECURSE SDBG_SOURCE "src/sdbg/*.cpp")
 FILE(GLOB_RECURSE CX1_SOURCE "src/sorting/*.cpp")
@@ -173,7 +176,7 @@ if(BUNDLED_GGCAT)
 endif()
 
 add_executable(klong src/native/entry.cpp src/native/platform.cpp src/native/workflow.cpp
-        src/native/end_anchors.cpp
+        src/native/end_anchors.cpp src/native/scaffolding.cpp
         ${CMAKE_CURRENT_BINARY_DIR}/native_pigz.cpp ${GGCAT_EMBED} $<TARGET_OBJECTS:klong_objects>)
 if(BUNDLED_GGCAT)
     add_dependencies(klong klong_ggcat)

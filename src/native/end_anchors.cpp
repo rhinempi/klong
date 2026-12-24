@@ -66,6 +66,28 @@ class FastaOutput {
   size_t records_{0}, bases_{0};
 };
 
+void write_extended_contig(FastaOutput &out, const std::string &header, const std::string &seq,
+                           const std::string &left, const std::string &right) {
+  if (left.empty() && right.empty()) {
+    out.write(header, seq);
+    return;
+  }
+  const auto sequence = left + seq + right;
+  auto label = header;
+  const auto start = label.find(" len=");
+  if (start != std::string::npos) {
+    const auto end = label.find_first_of(" \t", start + 5);
+    label.replace(start + 5, end == std::string::npos ? end : end - start - 5,
+                  std::to_string(sequence.size()));
+  }
+  out.write(label, sequence);
+}
+
+std::string contig_name(const std::string &header) {
+  const auto start = header.find_first_not_of(" \t", 1);
+  return header.substr(start, header.find_first_of(" \t", start) - start);
+}
+
 std::string graph_header(size_t id, const std::string &source_header) {
   const auto mul = field(source_header, "multi=");
   if (mul.empty()) throw Error("Missing contig multiplicity: " + source_header);
@@ -606,6 +628,132 @@ void write_local_extension_ends(const std::string &source, const std::string &ou
     }
   });
   out.finish();
+}
+
+namespace {
+
+template <typename Emit>
+void walk_references(size_t id, const std::string &header, size_t length,
+                     size_t end_length, const Emit &emit) {
+  const auto flag = field(header, "flag=");
+  if (!flag.empty() && (std::stoul(flag) & contig_flag::kLoop)) return;
+  const auto name = header.substr(0, header.find_first_of(" \t"));
+  const auto reference = std::to_string(id);
+  if (ends_with(name, "|cut_start") || ends_with(name, "|start")) {
+    emit(reference + "|start", 0, std::min(length, end_length));
+  } else if (ends_with(name, "|cut_end") || ends_with(name, "|end")) {
+    const auto span = std::min(length, end_length);
+    emit(reference + "|end", length - span, span);
+  } else if (length >= 2 * end_length) {
+    emit(reference + "|start", 0, end_length);
+    emit(reference + "|end", length - end_length, end_length);
+  } else {
+    emit(reference, 0, length);
+  }
+}
+
+}  // namespace
+
+void write_walk_reference(const std::string &source, const std::string &output,
+                          size_t end_length) {
+  FastaOutput out(output);
+  size_t id = 0;
+  read_fasta(source, [&](const std::string &header, const std::string &seq) {
+    walk_references(id++, header, seq.size(), end_length,
+                    [&](const std::string &name, size_t start, size_t length) {
+      if (length) out.write('>' + name, seq.substr(start, length));
+    });
+  });
+  out.finish();
+}
+
+void apply_end_walks(const std::string &source, const std::string &walks,
+                     const std::string &output, size_t end_length) {
+  std::ifstream input(walks);
+  if (!input) throw Error("Cannot read " + walks);
+  std::string row;
+  auto advance = [&]() {
+    if (!std::getline(input, row)) {
+      if (!input.eof() || input.bad()) throw Error("Cannot read " + walks);
+      row.clear();
+    }
+  };
+  advance();
+  FastaOutput out(output);
+  size_t id = 0;
+  read_fasta(source, [&](const std::string &header, const std::string &seq) {
+    std::string left, right;
+    walk_references(id++, header, seq.size(), end_length,
+                    [&](const std::string &name, size_t, size_t) {
+      const auto first = row.find('\t');
+      if (first != name.size() || row.compare(0, first, name) != 0) return;
+      const auto second = row.find('\t', first + 1);
+      if (second == std::string::npos) throw Error("Invalid contig-end walk record: " + name);
+      if (second != first + 1) left = row.substr(first + 1, second - first - 1);
+      if (second + 1 != row.size()) right = row.substr(second + 1);
+      advance();
+    });
+    write_extended_contig(out, header, seq, left, right);
+  });
+  if (!row.empty()) throw Error("Contig-end walks do not match the graph backbone: " + walks);
+  out.finish();
+}
+
+EndExtensionStats apply_end_consensus(const std::string &source, const std::string &consensus,
+                                     const std::string &output, size_t end_length) {
+  struct Extension {
+    std::string sequence;
+    size_t left, right;
+  };
+  // The consensus file follows the sorted reference order, which can differ
+  // from that of the initial assembly FASTA.
+  std::unordered_map<std::string, Extension> extensions;
+  read_fasta(consensus, [&](const std::string &header, const std::string &seq) {
+    const size_t left = std::stoull(field(header, "left_extension="));
+    const size_t right = std::stoull(field(header, "right_extension="));
+    if (left > seq.size() || right > seq.size() - left)
+      throw Error("Invalid consensus lengths: " + header);
+    if (!extensions.emplace(contig_name(header), Extension{seq, left, right}).second)
+      throw Error("Duplicate contig-end consensus: " + header);
+  });
+
+  FastaOutput out(output);
+  EndExtensionStats stats;
+  read_fasta(source, [&](const std::string &header, const std::string &seq) {
+    const auto name = contig_name(header);
+    std::string left, right;
+    auto apply = [&](const std::string &ref, size_t offset, size_t length, bool allow_left, bool allow_right) {
+      const auto it = extensions.find(ref);
+      if (it == extensions.end()) return;
+      const auto &extension = it->second;
+      const auto &extended = extension.sequence;
+      if ((!allow_left && extension.left) || (!allow_right && extension.right) ||
+          extended.size() - extension.left - extension.right != length ||
+          seq.compare(offset, length, extended, extension.left, length) != 0)
+        throw Error("Consensus reference does not match initial contig: " + ref);
+      if (allow_left) left = extended.substr(0, extension.left);
+      if (allow_right) right = extended.substr(extended.size() - extension.right);
+      extensions.erase(it);
+    };
+    if (seq.size() < 2 * end_length) {
+      apply(name, 0, seq.size(), true, true);
+    } else {
+      apply(name + "|start", 0, end_length, true, false);
+      apply(name + "|end", seq.size() - end_length, end_length, false, true);
+    }
+
+    const auto flag = field(header, "flag=");
+    if (!flag.empty() && (std::stoul(flag) & contig_flag::kLoop)) {
+      out.write(header, seq);
+      return;
+    }
+    stats.extended += !left.empty() || !right.empty();
+    stats.bases_added += left.size() + right.size();
+    write_extended_contig(out, header, seq, left, right);
+  });
+  if (!extensions.empty()) throw Error("Consensus has no matching initial contig: " + extensions.begin()->first);
+  out.finish();
+  return stats;
 }
 
 size_t write_flanking_cut_out(const std::string &source, const std::string &backbone,

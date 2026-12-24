@@ -3,6 +3,7 @@
 //
 
 #include "hash_mapper.h"
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include "sequence/io/contig/contig_reader.h"
@@ -76,7 +77,12 @@ void HashMapper::LoadAndBuild(const std::string &contig_file, int32_t min_len,
     while (auto record = reader.ReadNext()) {
       if (consensus_ends && record->seq.l == 0)
         throw std::runtime_error("Empty consensus reference in " + contig_file);
-      if (!consensus_ends && record->seq.l < static_cast<size_t>(min_len)) continue;
+      if (!consensus_ends) {
+        if (record->seq.l < static_cast<size_t>(min_len)) continue;
+        const auto &comment = record->comment;
+        if (comment.l > 5 && std::memcmp(comment.s, "flag=", 5) == 0 &&
+            (std::strtoul(comment.s + 5, nullptr, 10) & contig_flag::kLoop)) continue;
+      }
       auto ends = 3;
       const auto &name = record->name;
       if (EndsWith(name, "|cut_start", 10) || (consensus_ends && EndsWith(name, "|start", 6))) ends = 1;

@@ -112,12 +112,13 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('--endmap-consensus-input stream', result.stderr)
         self.assertFalse((output / 'tmp/flash').exists())
 
-    def test_default_local_recruitment_streams_three_reads_per_overlap_length(self):
-        output = self.root / 'default local recruitment'
+    def test_default_local_recruitment_consensus_joins_initial_contigs(self):
+        output = self.root / 'local recruitment consensus'
         self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
                      '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
         options = json.loads((output / 'options.json').read_text())
-        self.assertEqual(options['extension_consensus_mapper'], 'local')
+        self.assertEqual(options['extension_consensus_mapper'], 'local-consensus')
+        self.assertTrue(options['joined_initial_consensus'])
         self.assertFalse(options['recruit_keep_all'])
         self.assertEqual(options['recruit_max_reads_per_end'], 0)
         self.assertFalse(options['pooled_flanking_consensus'])
@@ -137,10 +138,41 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertEqual(params[params.index('--max_reads_per_end') + 1], '0')
             self.assertNotIn('--recruit_keep_all', params)
 
-        # A run created before the option was added continues with the stage off.
+        intermediate = output / 'intermediate_contigs'
+        joined = intermediate / 'k61.consensus.extend.contigs.fa'
+        self.assertTrue(joined.is_file())
+        self.assertEqual([header.split()[0] for header in fasta(joined)],
+                         [header.split()[0] for header in fasta(intermediate / 'k61.contigs.fa')])
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core"' in line]
+        initial_local = next(args for args in commands if args[1] == 'local' and str(joined) in args)
+        graphs = {int(args[args.index('-k') + 1]): args for args in commands if args[1] == 'seq2sdbg'}
+        self.assertLess(commands.index(initial_local), commands.index(graphs[21]))
+        self.assertEqual(graphs[21][graphs[21].index('--local_contig') + 1], str(intermediate / 'k61.local.fa'))
+        self.assertNotIn('--addi_contig', graphs[21])
+        for k in (31, 41, 101):
+            self.assertIn('--addi_contig', graphs[k])
+        self.assertEqual(list(intermediate.rglob('*.consensus.extend.contigs.fa')), [joined])
+        self.assertCountEqual(fasta(intermediate / 'flanking/k81.last-assembly.contigs.fa').values(), [
+            seq for source in [intermediate / 'k61.contigs.fa',
+                               *(intermediate / f'extension/k{k}.contigs.fa' for k in (21, 31, 41))]
+            for seq in fasta(source).values()])
+
+        previous = dict(options)
+        previous.pop('joined_initial_consensus')
+        (output / 'options.json').write_text(json.dumps(previous))
+        migrated = self.invoke(['--continue', '-o', output])
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', migrated.stderr)
+        self.assertIn('Join initial consensus to k = 61 contigs', migrated.stderr)
+        log = (output / 'log').read_text()
+
+        # Older runs used "local" for voting and kept pooled extension off.
         options.pop('pooled_flanking_consensus')
+        options['extension_consensus_mapper'] = 'local'
         (output / 'options.json').write_text(json.dumps(options))
         self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
+        saved = json.loads((output / 'options.json').read_text())
+        self.assertEqual(saved['extension_consensus_mapper'], 'local-consensus')
         result = self.invoke(['--continue', '--pooled-flanking-consensus',
                               '--no-endmap-flanking-consensus', '-o', output])
         self.assertIn('Reuse native checkpoint: extension/assemble-k41', result.stderr)
@@ -176,6 +208,147 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('Build cut-out flanking graph for k = 81', resumed.stderr)
         self.assertIn('Recruit packed reads to k = 81 contig ends', resumed.stderr)
         self.assertFalse(json.loads((output / 'options.json').read_text())['pooled_flanking_consensus'])
+
+        switched = self.invoke(['--continue', '--extension-consensus-mapper', 'local', '-o', output])
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', switched.stderr)
+        self.assertIn('Recruit packed reads to k = 61 contig ends for local k-mer walks', switched.stderr)
+        self.assertTrue((output / 'intermediate_contigs/k61.kwalk.extend.contigs.fa').is_file())
+
+    def test_walk_and_local_assembly_use_separate_graph_inputs(self):
+        output = self.root / 'local end walks'
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
+                     '--extension-consensus-mapper', 'local',
+                     '--keep-tmp-files', '-t', '2', '-m', '200000000', '-o', output])
+        options = json.loads((output / 'options.json').read_text())
+        self.assertEqual(options['extension_consensus_mapper'], 'local')
+        self.assertEqual(options['local_end_walk_version'], 'local-end-walk-v5')
+        self.assertFalse(options['pooled_flanking_consensus'])
+        self.assertFalse(options['recruit_keep_all'])
+        self.assertEqual(options['recruit_max_reads_per_end'], 0)
+        log = (output / 'log').read_text()
+        self.assertEqual(re.findall(r'Recruit packed reads to k = (\d+)', log), ['61', '61', '21', '31', '81'])
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core"' in line]
+        self.assertFalse(any(args[1] in ('endconsensus', 'refsort') for args in commands))
+        intermediate = output / 'intermediate_contigs'
+        extension = intermediate / 'extension'
+        flanking = intermediate / 'flanking'
+        graphs = {int(args[args.index('-k') + 1]): args for args in commands if args[1] == 'seq2sdbg'}
+        self.assertEqual(list(graphs), [61, 21, 31, 41, 81, 101, 121, 141])
+        pool = flanking / 'k81.last-assembly.contigs.fa'
+        graph_inputs = {
+            21: extension / 'k21.kwalk.extend.contigs.fa',
+            31: extension / 'k31.kwalk.extend.contigs.fa',
+            41: extension / 'k41.kwalk.extend.contigs.fa',
+            81: pool,
+            101: flanking / 'k101.kwalk.extend.contigs.fa',
+            121: flanking / 'k101.contigs.fa',
+            141: flanking / 'k121.contigs.fa',
+        }
+        local_inputs = {
+            21: intermediate / 'k61.local.fa',
+            31: extension / 'k21.local.fa',
+            41: extension / 'k31.local.fa',
+            101: flanking / 'k81.local.fa',
+            121: flanking / 'k101.local.fa',
+            141: flanking / 'k121.local.fa',
+        }
+        for k, input_fasta in graph_inputs.items():
+            graph = graphs[k]
+            self.assertEqual(graph[graph.index('--contig') + 1], str(input_fasta))
+            if k in local_inputs:
+                self.assertEqual(graph[graph.index('--local_contig') + 1], str(local_inputs[k]))
+            else:
+                self.assertNotIn('--local_contig', graph)
+        self.assertEqual(graphs[81][graphs[81].index('--kmer_from') + 1], '41')
+        self.assertCountEqual(fasta(pool).values(), [
+            seq for source in (intermediate / 'k61.kwalk.extend.contigs.fa',
+                               extension / 'k21.contigs.fa', extension / 'k31.contigs.fa',
+                               extension / 'k41.contigs.fa')
+            for seq in fasta(source).values()])
+
+        local = [args for args in commands if args[1] == 'local' and '--recruit_walk' not in args]
+        self.assertEqual([args[args.index('-c') + 1] for args in local], list(map(str, [
+            intermediate / 'k61.kwalk.extend.contigs.fa',
+            extension / 'k21.contigs.fa', extension / 'k31.contigs.fa', extension / 'k41.contigs.fa',
+            flanking / 'k81.contigs.fa', flanking / 'k101.contigs.fa', flanking / 'k121.contigs.fa',
+            flanking / 'k141.contigs.fa',
+        ])))
+        for assembly, before, after in zip(local, graphs, list(graphs)[1:]):
+            self.assertLess(commands.index(graphs[before]), commands.index(assembly))
+            self.assertLess(commands.index(assembly), commands.index(graphs[after]))
+        for assembly in local[:4]:
+            self.assertIn('--extend_ends', assembly)
+        self.assertEqual(local[3][local[3].index('--kmax') + 1], '41')
+        self.assertTrue((extension / 'k41.local.fa').is_file())
+        self.assertTrue((flanking / 'k141.local.fa').is_file())
+        self.assertFalse(list(intermediate.rglob('*.local.extend.contigs.fa')))
+        self.assertFalse((flanking / 'k141.sdbg.local.fa').exists())
+        original = fasta(intermediate / 'k61.contigs.fa')
+        walked = fasta(intermediate / 'k61.kwalk.extend.contigs.fa')
+        self.assertEqual(len(original), len(walked))
+        self.assertTrue(all(a in b for a, b in zip(original.values(), walked.values())))
+        result = self.invoke(['--continue', '--pooled-flanking-consensus', '-o', output])
+        self.assertIn('Reuse native checkpoint: extension/assemble-k41', result.stderr)
+        self.assertIn('Recruit packed reads to pooled contig ends for local k-mer walks', result.stderr)
+        self.assertTrue((flanking / 'k81.pooled.kwalk.extend.contigs.fa').is_file())
+
+        options_path = output / 'options.json'
+        earlier = json.loads(options_path.read_text())
+        earlier['local_end_walk_version'] = 'local-end-walk-v4'
+        options_path.write_text(json.dumps(earlier))
+        upgraded = self.invoke(['--continue', '-o', output])
+        self.assertIn('Reuse native checkpoint: assemble-reverse-reduction-k61', upgraded.stderr)
+        self.assertIn('Local assembly for extension k = 21 from k = 61', upgraded.stderr)
+        self.assertIn('Build extension SdBG from contigs for k = 41', upgraded.stderr)
+
+    def test_recruited_walks_shift_k_and_require_two_distinct_reads(self):
+        rng = random.Random(72)
+        def dna(n):
+            return ''.join(rng.choices('ACGT', k=n))
+        def rc(seq):
+            return seq.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+        references = {name: dna(150) for name in ('down|end', 'fork|end', 'left|start', 'single|end', 'ambiguous|end')}
+        repeated = dna(23)
+        fork_tail = dna(10) + 'AAAA' + repeated + 'A' + dna(6) + 'CCCC' + repeated + 'C' + dna(15)
+        down_tail, left_tail = dna(32), dna(30)
+        reads = []
+        for name, anchor in references.items():
+            if name == 'down|end':
+                shared = anchor[-100:]
+                shared = shared[:-21] + ('A' if shared[-21] != 'A' else 'C') + shared[-20:]
+                reads.extend([shared + down_tail, rc(shared + down_tail)])
+            elif name == 'fork|end':
+                reads.extend([anchor[-100:] + fork_tail, rc(anchor[-100:] + fork_tail)])
+            elif name == 'left|start':
+                reads.extend([left_tail + anchor[:100], rc(left_tail + anchor[:100])])
+            elif name == 'single|end':
+                reads.append(anchor[-100:] + dna(40))
+            else:
+                reads.extend([anchor[-100:] + 'A' + dna(30)] * 2)
+                reads.extend([anchor[-104:] + 'C' + dna(30)] * 2)
+        reference = self.root / 'walk anchors.fa'
+        reference.write_text(''.join(f'>{name}\n{seq}\n' for name, seq in references.items()))
+        query = self.root / 'walk-reads.fa'
+        query.write_text(''.join(f'>read{i}\n{seq}\n' for i, seq in enumerate(reads)))
+        library = self.root / 'walk.lib'
+        library.write_text(f'{query.name}\nse {query.name}\n')
+        subprocess.run([str(self.binary), '--core', 'buildlib', str(library), str(library), '2'],
+                       cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+        output = self.root / 'walks.tsv'
+        args = ['--core', 'local', '--recruit_walk', '-c', reference, '-l', library, '-o', output]
+        expected = {
+            'down|end': ['', down_tail],
+            'fork|end': ['', fork_tail],
+            'left|start': [left_tail, ''],
+        }
+        for threads in (1, 4):
+            self.invoke(args + ['-t', threads])
+            actual = {name: ends for name, *ends in
+                      (row.split('\t') for row in output.read_text().splitlines())}
+            self.assertEqual(actual, expected)
+        self.invoke(args + ['-t', 2, '--max_reads_per_end', 1])
+        self.assertEqual(output.read_text(), '')
 
     def test_endmap_streams_consensus_for_extension_and_low_k_flanking(self):
         output = self.root / 'extension consensus'
@@ -434,6 +607,399 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn('Reuse native checkpoint: extension/cut-out-local-extension-graph-k61-to-k21', resumed.stderr)
         self.assertEqual(final.read_bytes(), original)
 
+    def test_native_scaffolding_links(self):
+        rng = random.Random(4201)
+
+        def dna(n):
+            return ''.join(rng.choices('ACGT', k=n))
+
+        def rc(s):
+            return s.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+
+        def write(path, seqs):
+            path.write_text(''.join(f'>{i}\n{s}\n' for i, s in enumerate(seqs)))
+
+        # One path with a positive splint gap, a reverse-oriented internal
+        # contig, and an exact overlap. Also test a span-only positive gap.
+        a, b, c, d, e = (dna(350) for _ in range(5))
+        gap, span = dna(22), dna(90)
+        c = b[-55:] + c
+        singles, mates = [], []
+
+        def splints(left, right, fill=''):
+            for i in range(4):
+                s = left[-85-i:] + fill + right[:88-i]
+                singles.append(rc(s) if i % 2 else s)
+
+        splints(a, b, gap)
+        splints(b, c[55:])
+        for i in range(4):
+            pair = [d[-80-i:] + span[:65], rc(span[-65:] + e[:80+i])]
+            mates.extend(pair[::-1] if i % 2 else pair)
+
+        # No supported choice at a fork, no sequence across a mate gap,
+        # no repeated start acting as independent support, no cycle.
+        f, g, h, j, l, m, n, x, y = (dna(350) for _ in range(9))
+        splints(f, g)
+        splints(f, h)
+        singles.extend([j[-80:] + l[:80]] * 10)
+        splints(m, n)
+        splints(n, m)
+        for i in range(4):
+            mates.extend([x[-100-i:], rc(y[:104-i])])
+        # Traverse the first path in reverse and reject a plausible
+        # repeat link with a large multiplicity difference.
+        low, high = dna(350), dna(350)
+        splints(low, high)
+        contigs = [c, rc(b), a, d, e, f, g, h, j, l, m, n, x, y, low, high]
+        source = self.root / 'scaffold-contigs.fa'
+        source.write_text(''.join(f'>{i} multi={40 if s == high else 10}\n{s}\n'
+                                  for i, s in enumerate(contigs)))
+        write(self.root / 'splints.fa', singles)
+        write(self.root / 'spans.fa', mates)
+        lib = self.root / 'scaffold.lib'
+        lib.write_text('single\nse splints.fa\npaired\ninterleaved spans.fa\n')
+        subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                       cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+        out = self.root / 'scaffold-result.fa'
+        expected = [rc(a + gap + b + c[55:]), d + span + e] + contigs[5:]
+        for threads in (1, 4):
+            result = self.invoke(['--native-scaffold', lib, out, 0, threads, '[31]', source])
+            self.assertIn('2 splint joins, 1 span joins', result.stderr)
+            self.assertCountEqual(fasta(out).values(), expected)
+            if threads == 1:
+                first_output = out.read_bytes()
+            else:
+                self.assertEqual(out.read_bytes(), first_output)
+        # A partial packed file must not replace the previous FASTA.
+        old = out.read_bytes()
+        packed = self.root / 'scaffold.lib.bin'
+        packed.write_bytes(packed.read_bytes()[:-4])
+        bad = self.invoke(['--native-scaffold', lib, out, 0, 2, '[31]', source], check=False)
+        self.assertNotEqual(bad.returncode, 0)
+        self.assertEqual(out.read_bytes(), old)
+
+    def test_scaffold_local_bridge_support(self):
+        def rc(seq):
+            return seq.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+        a, b = self.genome[:350], self.genome[350:700]
+        earlier, gap = self.genome[700:1050], self.genome[1050:1140]
+        src = self.root / 'parents.fa'
+        src.write_text(f'>a\n{a}\n>b\n{b}\n')
+        previous = self.root / 'earlier.fa'
+        previous.write_text(f'>previous\n{earlier}\n')
+        local = self.root / 'parents.local.fa'
+        out = self.root / 'bridges.fa'
+        lib = self.root / 'pairs.lib'
+        lib.write_text('paired\ninterleaved pairs.fa\n')
+        def pairs(count, overhang=''):
+            reads = []
+            for i in range(count):
+                reads.extend([a[-100-i:] + overhang, rc(b[:102+i])])
+            (self.root / 'pairs.fa').write_text(''.join(f'>r{i}\n{s}\n' for i,s in enumerate(reads)))
+            subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                           cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+        def run(expected, threads=2):
+            result = self.invoke(['--native-scaffold', lib, out, 0, threads, '[31]', '--mhm2-depth',
+                                  '--local-bridges', local, previous, src])
+            self.assertCountEqual(fasta(out).values(), [earlier] + expected)
+            return result
+        span = a[-100:] + gap + b[:70]
+        # Three duplicate assembly records cannot give two pairs a third vote.
+        local.write_text(''.join(f'>lc_0_strand_1_id_{i}\n{span}\n' for i in range(3)))
+        pairs(2)
+        run([a, b])
+        pairs(4)
+        self.invoke(['--native-scaffold', lib, out, 0, 2, '[31]', '--mhm2-depth', previous, src])
+        self.assertCountEqual(fasta(out).values(), [earlier, a, b])
+        for threads in (1, 4):
+            result = run([a + gap + b], threads)
+            self.assertIn('1 accepted joins, 90 gap bases filled', result.stderr)
+        # Partial tails from opposite ends must overlap each other unambiguously.
+        local.write_text(f'>lc_0_strand_1_id_0\n{a[-100:] + gap[:65]}\n'
+                         f'>lc_1_strand_0_id_0\n{gap[-65:] + b[:100]}\n')
+        run([a + gap + b])
+        local.write_text(f'>lc_0_strand_1_id_0\n{a[-100:] + gap[:65]}\n')
+        run([a, b])
+        local.write_text(f'>lc_0_strand_1_id_0\n{span}\n>lc_0_strand_1_id_1\n{a[-100:] + rc(gap)}\n')
+        run([a, b])
+        local.write_text(f'>lc_0_strand_1_id_0\n{span}\n')
+        pairs(4, rc(gap[:1]))
+        run([a, b])
+        self.assertEqual(src.read_text(), f'>a\n{a}\n>b\n{b}\n')
+        # A rescued span from a to b must not block a direct splint from
+        # a to an earlier contig, even when both links have equal support.
+        (self.root / 'direct.fa').write_text(''.join(
+            f'>s{i}\n{a[-85-i:] + earlier[:80+i]}\n' for i in range(4)))
+        lib.write_text('paired\ninterleaved pairs.fa\nsingle\nse direct.fa\n')
+        pairs(4)
+        result = self.invoke(['--native-scaffold', lib, out, 0, 2, '[31]', '--mhm2-depth',
+                              '--local-bridges', local, previous, src])
+        self.assertIn('1 resolved spans, 0 accepted joins', result.stderr)
+        self.assertCountEqual(fasta(out).values(), [rc(a + earlier), b])
+
+    def test_scaffold_bridge_follows_reversed_end(self):
+        def rc(seq):
+            return seq.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+        a, b, c = self.genome[:350], self.genome[350:700], self.genome[700:1050]
+        gap = self.genome[1100:1190]
+        src = self.root / 'parents.fa'
+        src.write_text(f'>b\n{rc(b)}\n>a\n{a}\n>c\n{c}\n')
+        local = self.root / 'parents.local.fa'
+        local.write_text(f'>lc_0_strand_0_id_0\n{b[-90:] + gap + c[:70]}\n')
+        (self.root / 'splints.fa').write_text(''.join(
+            f'>s{i}\n{a[-110-i:] + b[:110+i]}\n' for i in range(4)))
+        (self.root / 'pairs.fa').write_text(''.join(
+            f'>l{i}\n{b[-80-i:]}\n>r{i}\n{rc(c[:80+i])}\n' for i in range(4)))
+        lib = self.root / 'rounds.lib'
+        lib.write_text('single\nse splints.fa\npaired\ninterleaved pairs.fa\n')
+        subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                       cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+        out = self.root / 'bridges.fa'
+        result = self.invoke(['--native-scaffold', lib, out, 0, 2, '[95,31]', '--mhm2-depth',
+                              '--local-bridges', local, src])
+        self.assertIn('Local bridges k=95: 0 resolved spans', result.stderr)
+        self.assertIn('Local bridges k=31: 1 resolved spans, 1 accepted joins', result.stderr)
+        self.assertEqual(list(fasta(out).values()), [a + b + gap + c])
+
+    def test_scaffold_local_overlap_only(self):
+        def rc(seq):
+            return seq.translate(str.maketrans('ACGT', 'TGCA'))[::-1]
+        a, b = self.genome[200:550], self.genome[600:1000]
+        left, right = self.genome[174:200], self.genome[550:598]
+        src = self.root / 'parents.contigs.fa'
+        local = self.root / 'parents.local.fa'
+        out = self.root / 'parents.extended.contigs.fa'
+        # Ordinals refer to local mapper order, after the loop and size filters.
+        src.write_text(f'>short flag=0 len=100\n{a[:100]}\n>loop flag=2 len=350\n{a}\n'
+                       f'>a flag=1 multi=42 len=350\n{a}\n>b flag=0 multi=5 len=400\n{b}\n')
+        original = src.read_bytes()
+        fragments = [(0, 0, rc(left + a[:120])), (0, 1, a[-100:] + right),
+                     (0, 1, rc(a[-175:] + right[:7])), (0, 1, a[-155:]),
+                     (1, 0, 'AAA' + b[:80]), (1, 0, 'TTT' + b[:80]),
+                     (1, 1, a[-120:] + right)]
+        local.write_text(''.join(f'>lc_{i}_strand_{side}_id_{j} flag=0 multi=1\n{seq}\n'
+                                 for j, (i, side, seq) in enumerate(fragments)))
+        args = ['--native-extend-local', src, local, out]
+        result = self.invoke(args)
+        self.assertIn('1 conflicting ends skipped', result.stderr)
+        self.assertEqual(list(fasta(out).values()), [a[:100], a, left + a + right, b])
+        self.assertIn('>a flag=1 multi=42 len=424', fasta(out))
+        self.assertEqual(src.read_bytes(), original)
+        self.assertEqual(Path(str(out)+'.info').read_text().split(), ['4', '1274'])
+        before = out.read_bytes()
+        repeat = b[-44:] + a + b[-44:]
+        repeated = self.root / 'repeat.contigs.fa'
+        repeated.write_text(f'>repeat flag=0 len={len(repeat)}\n{repeat}\n')
+        local.write_text(f'>lc_0_strand_1_id_0 flag=0 multi=1\n{b[-44:]+right}\n')
+        repeat_out = self.root / 'repeat.out.fa'
+        self.invoke(['--native-extend-local', repeated, local, repeat_out])
+        self.assertEqual(list(fasta(repeat_out).values()), [repeat])
+        local.write_text(f'>lc_10_strand_1_id_0 flag=0 multi=1\n{a}\n')
+        self.assertNotEqual(self.invoke(args, check=False).returncode, 0)
+        self.assertEqual(out.read_bytes(), before)
+
+    def test_scaffold_alignment_depth(self):
+        # Deliberately misleading FASTA multiplicities. Only the aligned
+        # reads should decide the depth of these two unique end sequences.
+        a, b = self.genome[:350], self.genome[350:700]
+        c, d = self.genome[700:1050], self.genome[1050:]
+        src = self.root / 'depth.contigs.fa'
+        src.write_text(f'>a multi=1\n{a}\n>b multi=40\n{b}\n>c multi=1\n{c}\n>d multi=1\n{d}\n')
+        reads = [x[-80-i:]+y[:80+i] for x, y in [(a, b), (c, d)] for i in range(4)]
+        reads += [c[100:250]] * 48
+        (self.root/'depth.fa').write_text(''.join(f'>r{i}\n{s}\n' for i,s in enumerate(reads)))
+        lib = self.root/'depth.lib'
+        lib.write_text('depth\nse depth.fa\n')
+        subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                       cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+        out = self.root/'depth.scaffolds.fa'
+        args = ['--native-scaffold', lib, out, 0]
+        self.invoke(args + [2, '[31]', src])
+        self.assertCountEqual(fasta(out).values(), [a, b, c+d])
+        for threads in (1, 4):
+            result = self.invoke(args + [threads, '[31]', '--mhm2-depth', src])
+            self.assertIn(f'{sum(map(len, reads))} aligned bases', result.stderr)
+            self.assertCountEqual(fasta(out).values(), [a+b, c, d])
+
+    def test_scaffold_depth_repeat_needs_far_flank(self):
+        # The long middle contig has anomalously high depth. A walk can
+        # cross it only when the far flank matches the starting depth.
+        a, b, c = self.genome[:400], self.genome[400:850], self.genome[850:1200]
+        src = self.root / 'bridge.contigs.fa'
+        src.write_text(f'>a\n{a}\n>b\n{b}\n>c\n{c}\n')
+        lib = self.root / 'bridge.lib'
+        lib.write_text('bridge\nse bridge.fa\n')
+        out = self.root / 'bridge.scaffolds.fa'
+        for connected in (False, True):
+            reads = [b[100:250]] * 90
+            reads += [a[-80-i:] + b[:80] for i in range(4)]
+            if connected:
+                reads += [b[-80-i:] + c[:80] for i in range(4)]
+            (self.root / 'bridge.fa').write_text(''.join(f'>r{i}\n{s}\n' for i, s in enumerate(reads)))
+            subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                           cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+            self.invoke(['--native-scaffold', lib, out, 0, 2, '[31]', '--mhm2-depth', src])
+            self.assertCountEqual(fasta(out).values(), [a+b+c] if connected else [a, b, c])
+
+    def test_scaffold_depth_competing_walks(self):
+        # The longest (first) contig is a leaf of a balanced fork. Its
+        # rejected first walk must not make the other branch appear unique.
+        a, b, c = self.genome[:350], self.genome[350:800], self.genome[800:1190]
+        src = self.root / 'fork.contigs.fa'
+        src.write_text(f'>a\n{a}\n>b\n{b}\n>c\n{c}\n')
+        lib = self.root/'fork.lib'
+        lib.write_text('fork\nse fork.fa\n')
+        out = self.root/'fork.scaffolds.fa'
+        for support in (3, 9):
+            reads = [a[-80-i:]+b[:80] for i in range(support)]
+            reads += [a[-80-i:]+c[:80] for i in range(3)]
+            (self.root/'fork.fa').write_text(''.join(f'>r{i}\n{s}\n' for i,s in enumerate(reads)))
+            subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                           cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+            self.invoke(['--native-scaffold', lib, out, 0, 2, '[31]', '--mhm2-depth', src])
+            self.assertCountEqual(fasta(out).values(), [a,b,c] if support == 3 else [a+b,c])
+
+    def test_scaffold_graph_input_preserves_weights_and_short_contigs(self):
+        a, b, loop, tiny = self.genome[:350], self.genome[350:800], self.genome[800:1150], self.genome[1150:1270]
+        src = self.root / 'weighted.fa'
+        src.write_text(f'>a flag=1 multi=6.0000 len=350\n{a}\n>b flag=0 multi=14.0000 len=450\n{b}\n'
+                       f'>circle flag=3 multi=9.0000 len=350\n{loop}\n>tiny flag=0 multi=2.5000 len=120\n{tiny}\n')
+        reads = [x[-80-i:]+y[:80+i] for x,y in [(a,b),(b,loop)] for i in range(4)]
+        (self.root/'weighted-reads.fa').write_text(''.join(f'>r{i}\n{s}\n' for i,s in enumerate(reads)))
+        lib = self.root/'weighted.lib'
+        lib.write_text('se\nse weighted-reads.fa\n')
+        subprocess.run([str(self.binary), '--core', 'buildlib', str(lib), str(lib), '2'],
+                       cwd=self.root, env=self.environment, check=True, capture_output=True, timeout=120)
+        out = self.root/'weighted.scaffolds.fa'
+        self.invoke(['--native-scaffold', lib, out, 300, 2, '[47,31]', '--mhm2-depth', '--graph-input', src])
+        headers = {seq: h for h,seq in fasta(out).items()}
+        self.assertCountEqual(headers, [a+b,loop,tiny])
+        self.assertIn('flag=0 multi=10.5000 len=800 contigs=2', headers[a+b])
+        self.assertIn('flag=3 multi=9.0000 len=350', headers[loop])
+        self.assertIn('flag=0 multi=2.5000 len=120', headers[tiny])
+        self.assertEqual(Path(str(out)+'.info').read_text().split(), ['3','1270'])
+
+    def test_scaffold_before_flanking_graph(self):
+        output = self.root / 'scaffold consensus'
+        self.invoke(['-1', self.first, '-2', self.second, '--presets', '2',
+                     '--keep-tmp-files', '--scaffold-before-k', '101', '--no-scaffold',
+                     '-t', '2', '-m', '200000000', '-o', output])
+        mid = output / 'intermediate_contigs/flanking'
+        source = mid / 'k81.contigs.fa'
+        scaffold = mid / 'k81.scaffolds.fa'
+        joined = mid / 'k81.scaffold.consensus.contigs.fa'
+        self.assertTrue(scaffold.exists())
+        self.assertFalse((output / 'final.scaffolds.fa').exists())
+        parents = fasta(scaffold)
+        updated = fasta(joined)
+        self.assertTrue(parents)
+        self.assertEqual(len(parents),len(updated))
+        for (h,seq),(j,extended) in zip(parents.items(),updated.items()):
+            self.assertEqual(h.split(' len=')[0],j.split(' len=')[0])
+            self.assertIn(seq,extended)
+            self.assertIn('len='+str(len(extended)),j)
+        stage = output / 'tmp/flanking/k101/scaffold-consensus'
+        self.assertTrue((stage / 'extensions.fa').exists())
+        self.assertFalse((output / 'tmp/flanking/k101/flanking-consensus/extensions.fa').exists())
+        log = (output / 'log').read_text()
+        self.assertIn('Join scaffold consensus to k = 81', log)
+        self.assertIn('--local-bridges', log)
+        commands = [json.loads(line[line.index('["--core"'):]) for line in log.splitlines()
+                    if 'command ' in line and '["--core"' in line]
+        g = next(a for a in commands if a[1]=='seq2sdbg' and a[a.index('-k')+1]=='101')
+        self.assertEqual(g[g.index('--contig')+1],str(joined))
+        self.assertNotIn('--addi_contig',g)
+        self.assertNotIn('--local_contig',g)
+        it = next(a for a in commands if a[1]=='iterate' and a[a.index('-k')+1]=='81')
+        self.assertEqual(it[it.index('-c')+1],str(joined))
+        self.assertTrue((mid/'k101.contigs.fa').is_file())
+        original = source.read_bytes()
+        old = self.invoke(['--continue','-o',output,'--scaffold-before-k','0'])
+        self.assertIn('Reuse native checkpoint: flanking/assemble-k81',old.stderr)
+        self.assertIn('Build cut-out flanking graph for k = 101',old.stderr)
+        self.assertFalse(json.loads((output/'options.json').read_text())['scaffold_before_k'])
+        resumed = self.invoke(['--continue','-o',output,'--scaffold-before-k','101'])
+        self.assertIn('Reuse native checkpoint: flanking/assemble-k81',resumed.stderr)
+        self.assertIn('Scaffold k = 81 before the k = 101 graph',resumed.stderr)
+        self.assertEqual(source.read_bytes(),original)
+        changed = self.invoke(['--continue','-o',output,'--scaffold-k-list','47,31'])
+        self.assertIn('Scaffold k = 81 before the k = 101 graph',changed.stderr)
+        self.assertIn('Join scaffold consensus to k = 81',changed.stderr)
+        for k in ('81','103'):
+            bad = self.invoke(['--continue','-o',output,'--scaffold-before-k',k],check=False)
+            self.assertNotEqual(bad.returncode,0)
+            self.assertIn('--scaffold-before-k',bad.stderr)
+
+    def test_scaffold_default_overrides(self):
+        for label, extra in [('disabled', ['--no-local']),
+                             ('legacy', ['--scaffold-depth', 'multiplicity', '--no-scaffold-bridge-local'])]:
+            output = self.assemble('scaffolds ' + label, extra=extra)
+            options = json.loads((output / 'options.json').read_text())
+            self.assertFalse(options['scaffold_bridge_local'])
+            self.assertFalse(options['scaffold_extend_local'])
+            self.assertNotIn('Scaffold local bridges:', (output / 'log').read_text())
+            self.assertEqual(options['scaffold_depth'], 'mhm2' if label == 'disabled' else 'multiplicity')
+            if label == 'legacy':
+                for key in ('scaffold_depth', 'scaffold_bridge_local', 'scaffold_extend_local'):
+                    options.pop(key)
+                (output / 'options.json').write_text(json.dumps(options))
+                (output / 'final.scaffolds.fa').unlink()
+                result = self.invoke(['--continue', '-o', output])
+                self.assertIn('depth filter multiplicity', result.stderr)
+                self.assertNotIn('Scaffold local bridges:', result.stderr)
+
+    def test_scaffold_workflow_resume(self):
+        output = self.assemble('scaffold workflow', extra=['--out-prefix', 'test'], keep=False)
+        contigs = output / 'test.contigs.fa'
+        scaffolds = output / 'test.scaffolds.fa'
+        old = contigs.read_bytes()
+        self.assertTrue(fasta(scaffolds))
+        options = json.loads((output / 'options.json').read_text())
+        self.assertTrue(options['scaffold'])
+        self.assertEqual(options['scaffold_k_list'], [95, 47, 31])
+        self.assertEqual(options['scaffold_depth'], 'mhm2')
+        self.assertTrue(options['scaffold_bridge_local'])
+        self.assertFalse(options['scaffold_extend_local'])
+        self.assertIn('Scaffold local bridges:', (output / 'test.log').read_text())
+        scaffolds.unlink()
+        result = self.invoke(['--continue', '-o', output])
+        self.assertTrue(scaffolds.exists())
+        self.assertIn('Scaffold contigs', result.stderr)
+        self.assertNotIn('Assemble contigs from SdBG', result.stderr)
+        self.invoke(['--continue', '-o', output, '--no-scaffold'])
+        self.assertFalse(scaffolds.exists())
+        resumed = self.invoke(['--continue', '-o', output, '--scaffold', '--scaffold-k-list', '41,31'])
+        self.assertIn('Scaffold contigs using packed reads at k = [41,31]', resumed.stderr)
+        self.assertNotIn('Assemble contigs from SdBG', resumed.stderr)
+        self.assertEqual(old, contigs.read_bytes())
+        changed = self.invoke(['--continue', '-o', output, '--scaffold-depth', 'mhm2',
+                               '--scaffold-extend-local'])
+        self.assertNotIn('Assemble contigs from SdBG', changed.stderr)
+        self.assertIn('Scaffold local extension:', changed.stderr)
+        self.assertIn('depth filter mhm2', changed.stderr)
+        self.assertEqual(old, contigs.read_bytes())
+        options = json.loads((output / 'options.json').read_text())
+        self.assertEqual(options['scaffold_depth'], 'mhm2')
+        self.assertTrue(options['scaffold_extend_local'])
+        bridge = self.invoke(['--continue', '-o', output, '--scaffold-bridge-local'])
+        self.assertIn('Scaffold local bridges:', bridge.stderr)
+        self.assertIn('depth filter mhm2', bridge.stderr)
+        self.assertNotIn('Scaffold local extension:', bridge.stderr)
+        self.assertNotIn('Assemble contigs from SdBG', bridge.stderr)
+        self.assertEqual(old, contigs.read_bytes())
+        options = json.loads((output / 'options.json').read_text())
+        self.assertTrue(options['scaffold_bridge_local'])
+        self.assertFalse(options['scaffold_extend_local'])
+        self.assertIn('Assembly already completed:', self.invoke(['--continue', '-o', output]).stderr)
+        invalid_mode = self.invoke(['--continue', '-o', output, '--scaffold-depth', 'mistyped'], check=False)
+        self.assertNotEqual(invalid_mode.returncode, 0)
+        self.assertIn('--scaffold-depth', invalid_mode.stderr)
+        for invalid in ('31,47', '41,41', '30', '13', '257'):
+            result = self.invoke(['--continue', '-o', output, '--scaffold-k-list', invalid], check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('--scaffold-k-list', result.stderr)
+
     def test_native_elf_and_direct_core_dispatch(self):
         with self.binary.open('rb') as source:
             self.assertEqual(source.read(4), b'\x7fELF')
@@ -466,6 +1032,41 @@ class NativeWorkflowTest(unittest.TestCase):
         self.invoke(['--continue', '-o', output], binary=binary)
         self.assertEqual(json.loads(options_path.read_text())['input_signatures'], before)
         self.assertEqual((output / 'final.contigs.fa').read_bytes(), contigs)
+
+    def test_final_contig_length_defaults_to_500_and_can_be_overridden(self):
+        output = self.root / 'final contig cutoff'
+        self.invoke(['--test', '--keep-tmp-files', '--k-list', '21',
+                     '-t', '2', '-m', '200000000', '-o', output])
+        options_path = output / 'options.json'
+        options = json.loads(options_path.read_text())
+        self.assertEqual(options['min_contig_len'], 500)
+        self.assertEqual(options['assembly_min_contig_len'], 200)
+
+        final = output / 'final.contigs.fa'
+        intermediate = output / 'intermediate_contigs/flanking/k21.contigs.fa'
+        # Final local bridging also reads this graph FASTA and its size metadata.
+        intermediate.write_text(''.join(f'>{n} flag=0 multi=1.0000 len={n}\n{self.genome[:n]}\n'
+                                        for n in (499, 500, 501)))
+        Path(str(intermediate)+'.info').write_text('3 1500\n')
+        intermediate_bytes = intermediate.read_bytes()
+        final.unlink()
+        (output / 'done').unlink()
+        self.invoke(['--continue', '-o', output])
+        self.assertEqual({h.split()[0] for h in fasta(final)}, {'>500', '>501'})
+
+        resumed = self.invoke(['--continue', '--min-contig-len', '501', '-o', output])
+        self.assertEqual({h.split()[0] for h in fasta(final)}, {'>501'})
+        self.assertEqual(intermediate.read_bytes(), intermediate_bytes)
+        self.assertNotIn('Assemble contigs from SdBG', resumed.stderr)
+
+        legacy = json.loads(options_path.read_text())
+        legacy.pop('assembly_min_contig_len')
+        options_path.write_text(json.dumps(legacy))
+        resumed = self.invoke(['--continue', '-o', output])
+        self.assertIn('Assembly already completed:', resumed.stderr)
+        restored = json.loads(options_path.read_text())
+        self.assertEqual(restored['assembly_min_contig_len'], 501)
+        self.assertEqual(restored['min_contig_len'], 501)
 
     def test_native_gzip_bzip2_and_concatenated_inputs(self):
         for extension, encoder in [('gz', gzip.compress), ('bz2', bz2.compress)]:
@@ -510,7 +1111,11 @@ class NativeWorkflowTest(unittest.TestCase):
         # early when neither iterative edges nor consensus overhangs remain.
         self.assertEqual(order, expected_order[:len(order)])
         self.assertGreaterEqual(len(order), 4)
-        self.assertNotIn('--core","local"', log)
+        # This consensus-only assembly uses local assembly exclusively for
+        # scaffold evidence after the last graph has completed.
+        local = [args for args in commands if args[1] == 'local']
+        self.assertEqual(len(local), 1)
+        self.assertTrue(local[0][local[0].index('-o') + 1].endswith('.scaffold.local.fa.tmp'))
         seed = output / 'tmp/flanking/k21/seed'
         self.assertEqual((output / 'intermediate_contigs/k21.local.fa').read_bytes(),
                          (seed / 'k21.contig_ends.extended.fa').read_bytes())
@@ -758,10 +1363,11 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_merged_unmerged_and_explicit_single_end_reads_are_retained(self):
         rng = random.Random(3192)
-        unmerged = [''.join(rng.choice('ACGT') for _ in range(100)) for _ in range(2)]
+        unmerged = [''.join(rng.choice('ACGT') for _ in range(length)) for length in (90, 100, 100, 100)]
         first, second = self.root / 'mixed.1.fq.gz', self.root / 'mixed.2.fq.gz'
-        for path, records in [(first, self.left + [('not-merged/1', unmerged[0])]),
-                              (second, self.right + [('not-merged/2', unmerged[1])])]:
+        for path, records in [
+                (first, self.left + [('unmerged-a/1', unmerged[0]), ('unmerged-b/1', unmerged[2])]),
+                (second, self.right + [('unmerged-a/2', unmerged[1]), ('unmerged-b/2', unmerged[3])])]:
             with gzip.open(path, 'wt') as target:
                 target.write(fastq(records))
         single = self.root / 'explicit-single.fa'
@@ -774,10 +1380,22 @@ class NativeWorkflowTest(unittest.TestCase):
         exports = output / 'tmp/flash'
         inputs = json.loads((exports / 'assembly_inputs.json').read_text())
         self.assertEqual(len(inputs), 3)
-        self.assertEqual(list(fasta(exports / 'library.0.unmerged.1.fa.gz').values()), [unmerged[0]])
-        self.assertEqual(list(fasta(exports / 'library.0.unmerged.2.fa.gz').values()), [unmerged[1]])
+        mates = [list(fasta(exports / f'library.0.unmerged.{j}.fa.gz').values()) for j in (1, 2)]
+        self.assertCountEqual(list(zip(*mates)), list(zip(unmerged[::2], unmerged[1::2])))
+        self.assertEqual(binary_sequences(output / 'tmp/reads.lib.bin')[-5:-1],
+                         [seq for pair in zip(*mates) for seq in pair])
         info = (output / 'tmp/reads.lib.lib_info').read_text().splitlines()
-        self.assertTrue(all(line.split()[-1] == '0' for line in info[2::2]))
+        self.assertEqual([line.split()[-1] for line in info[2::2]], ['0', '1', '0'])
+
+        # This read maps inward of the right boundary. Its mate has no
+        # alignment to the reference, so only mate recruitment can add a read.
+        anchor = self.root / 'unmerged mate anchor.fa'
+        sequence = ''.join(rng.choice('ACGT') for _ in range(220)) + unmerged[0]
+        anchor.write_text(f'>anchor flag=0 multi=1 len={len(sequence)}\n{sequence}\n')
+        Path(str(anchor) + '.info').write_text(f'1 {len(sequence)}\n')
+        result = self.invoke(['--core', 'local', '-c', anchor, '-l', output / 'tmp/reads.lib',
+                              '-t', 2, '-o', self.root / 'mate recruited local.fa'])
+        self.assertIn('Lib 1: total 4 reads, aligned 1, added 1 reads to local assembly', result.stderr)
         directory = output / 'tmp/flanking/k21'
         mapping = json.loads((directory / 'flank_mapping/mapping.json').read_text())
         self.assertEqual([entry['path'] for entry in mapping['configuration']['queries']], inputs)
@@ -846,14 +1464,25 @@ class NativeWorkflowTest(unittest.TestCase):
         # The synthetic pairs overlap by only 40 bp, so requiring 90 prevents merging.
         output = self.assemble('all unmerged', extra=['--flash-min-overlap', '90', '--flash-max-overlap', '100'])
         expected = [seq for pair in zip(self.left, self.right) for _, seq in pair]
-        self.assertEqual(collections.Counter(binary_sequences(output / 'tmp/reads.lib.bin')),
-                         collections.Counter(expected))
+        self.assertEqual(binary_sequences(output / 'tmp/reads.lib.bin'), expected)
+        info = output / 'tmp/reads.lib.lib_info'
+        self.assertEqual([line.split()[-1] for line in info.read_text().splitlines()[2::2]], ['1'])
         self.assertEqual(fasta(output / 'tmp/flash/library.0.merged.fa.gz'), {})
         inputs = json.loads((output / 'tmp/flash/assembly_inputs.json').read_text())
         self.assertEqual(len(inputs), 2)
         self.assertTrue(all('.unmerged.' in path for path in inputs))
         mapping = json.loads((output / 'tmp/flanking/k21/flank_mapping/mapping.json').read_text())
         self.assertEqual([entry['path'] for entry in mapping['configuration']['queries']], inputs)
+
+        checkpoints = output / 'checkpoints.native.json'
+        state = json.loads(checkpoints.read_text())
+        state['read-library'] = state.pop('read-library-flash-paired-v1')
+        checkpoints.write_text(json.dumps(state))
+        (output / 'done').unlink()
+        resumed = self.invoke(['--continue', '-o', output])
+        self.assertIn('Reuse native checkpoint: flash-assembly-inputs-v2', resumed.stderr)
+        self.assertIn('Resume at native stage: read-library-flash-paired-v1', resumed.stderr)
+        self.assertEqual(binary_sequences(output / 'tmp/reads.lib.bin'), expected)
 
     def test_no_merge_pairs_preserves_original_mates(self):
         output = self.assemble('original mates opt out', extra=['--no-merge-pairs'])
@@ -1111,7 +1740,10 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(len([args for args in commands if args[1] == 'endconsensus']), 4)
         locals_ = [args for args in commands if args[1] == 'local']
         iterations = [args for args in commands if args[1] == 'iterate']
-        self.assertEqual(len(locals_), 3)
+        self.assertEqual(len(locals_), 4)
+        scaffold_local = locals_.pop()
+        self.assertEqual(scaffold_local[scaffold_local.index('-c') + 1], str(flanking / 'k141.contigs.fa'))
+        self.assertEqual(scaffold_local[scaffold_local.index('-o') + 1], str(flanking / 'k141.scaffold.local.fa.tmp'))
         self.assertEqual(len(iterations), 3)
         for from_k, to_k, graph, local_command, iteration in zip((81, 101, 121), (101, 121, 141),
                                                                 graphs[1:], locals_, iterations):
@@ -2471,7 +3103,7 @@ class NativeWorkflowTest(unittest.TestCase):
         failed = self.invoke(['--continue', '-o', output], check=False)
         self.assertNotEqual(failed.returncode, 0)
         state = json.loads((output / 'checkpoints.native.json').read_text())
-        self.assertFalse(state.get('read-library', False))
+        self.assertFalse(state.get('read-library-flash-paired-v1', False))
         blocker.rmdir()
         library.write_bytes(b'partial data from an interrupted stage')
         self.invoke(['--continue', '-o', output])

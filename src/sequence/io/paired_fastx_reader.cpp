@@ -3,6 +3,7 @@
 //
 
 #include "paired_fastx_reader.h"
+#include <stdexcept>
 
 int64_t PairedFastxReader::Read(SeqPackage *pkg, int64_t max_num,
                                 int64_t max_num_bases, bool reverse) {
@@ -33,6 +34,8 @@ int64_t PairedFastxReader::Read(SeqPackage *pkg, int64_t max_num,
         return i + 2;
       }
     } else {
+      if (r0 || r1)
+        throw std::runtime_error("Paired read files contain different numbers of sequences");
       return i;
     }
   }

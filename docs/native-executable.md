@@ -25,23 +25,25 @@ cmake --build . -- -j4
 Normal builds are dynamically linked against standard C/C++ runtime, OpenMP,
 zlib, and bzip2 libraries. `STATIC_BUILD=ON` retains the static-link option for
 the C++ executable where static dependency libraries are available.
-The default extension workflow combines streaming local assembly with local
-read recruitment and consensus. Recruitment reads the packed FLASH exports,
-keeps up to three reads per end and overlap length, and streams grouped
-alignments directly into consensus. Flanking carries forward consensus from
-flanking assemblies below k100. Select `--extension-consensus-mapper endmap`
-to use Endmap with `refsort`. Use
+The default `local-consensus` workflow combines streaming local assembly with
+positional consensus from MEGAHIT-derived read recruitment. The recruiter
+reads the packed FLASH library and keeps up to three reads per end and
+overlap length. Klong joins the initial consensus tails to the main contigs
+before local assembly. Select `--extension-consensus-mapper local` for
+k-mer walks or `--extension-consensus-mapper endmap` to use Endmap with
+`refsort`. Use
 `--endmap-consensus-input bam` to save a BAM checkpoint with bundled SAMtools
 before decoding it through `refsort`. `--keep-tmp-files` keeps the checkpoint
 after assembly completes.
 `--no-endmap-flanking-consensus` skips consensus after low-k flanking
 assemblies. `--no-extension-consensus` selects streaming local assembly and
 SdBG during extension. Changing the extension consensus input mode or mapper
-on `--continue` rebuilds the extension and flanking stages and reuses the initial assembly.
+on `--continue` rebuilds the extension and flanking stages and can reuse the
+initial assembly when its checkpoints are still available.
 
 Select `--extension-consensus-mapper minimap2` to use Minimap2 with
 extension-only coordinate-sorted BAM consensus. On a continued run, use
-`--extension-consensus --extension-consensus-mapper local --endmap-flanking-consensus`
+`--extension-consensus --extension-consensus-mapper local-consensus --endmap-flanking-consensus`
 to enable the current default workflow explicitly. For Endmap's overlap rules
 and standalone command, see [strict contig-end mapping](contig-end-consensus.md#strict-contig-end-mapping).
 
@@ -66,6 +68,183 @@ or `klong endconsensus ...`.
 New runs write to `./klong_out` by default. To resume an earlier native run
 in the old default directory, use `klong --continue -o megahit_out`.
 The checkpoint format is shared between the two native binaries.
+
+## Scaffolding
+
+Klong runs its native scaffolder after the last contig assembly and before
+temporary read files are removed. It reads the same intermediate FASTAs used
+for the contig export. A short contig can therefore contribute to a scaffold
+even when it falls below `--min-contig-len` on its own. Klong applies that
+cutoff independently to both exports. `--out-prefix sample` produces
+`sample.contigs.fa` and `sample.scaffolds.fa`. Unjoined contigs are retained
+in the scaffold output when they reach the cutoff. The `contigs=` field in
+each scaffold header gives the number of source contigs.
+
+All presets enable scaffolding for new runs. `--no-scaffold` disables it.
+`--continue` preserves the saved setting, including contig-only behavior for
+older runs. `klong --continue --scaffold -o out` can add scaffolds to a
+completed run with its intermediate contigs and original inputs available.
+Klong rebuilds the packed library if cleanup removed it. Changing only the
+scaffolding options reuses completed contig assembly.
+
+### Consensus on intermediate scaffolds
+
+Use `--scaffold-before-k 101` with preset 1 or 2 to scaffold k81 contigs,
+call consensus at scaffold ends and build the k101 SdBG from those sequences.
+For example, to enable this on a saved run and keep intermediate results, use
+
+```sh
+klong --continue -o out --scaffold-before-k 101 --keep-tmp-files
+```
+
+The target must have a predecessor in the flanking k list. The option
+requires the paired-read FLASH workflow with extension graphs and
+`local-consensus` or `endmap`. It enables consensus for that specific
+transition independently of the usual below-k100 switch. Other flanking
+transitions keep their original inputs. Use `--scaffold-before-k 0` to
+disable the experiment, which is off by default. The separate
+`--no-scaffold` switch controls the final scaffold export.
+
+For the k81 to k101 transition, Klong performs these steps.
+
+1. Scaffold `intermediate_contigs/flanking/k81.contigs.fa` with the selected
+   depth filter and scaffold seed lengths. By default `k81.local.fa` can
+   resolve gaps in supported links. The intermediate `k81.scaffolds.fa`
+   keeps all lengths, including sequences shorter than the export cutoff.
+   That cutoff still sets the minimum starting length for depth walks.
+2. Recruit reads to the outer 290 nt at each end or to the whole sequence
+   if shorter than 580 nt. Save consensus under
+   `tmp/flanking/k101/scaffold-consensus/`. Only outward extensions are
+   applied. Scaffold interiors and closed loops are preserved.
+3. Write `k81.scaffold.consensus.contigs.fa` beside the intermediate
+   scaffolds. This file supplies both `iterate -c` and `seq2sdbg --contig`.
+   The graph receives iterative edges, with no second copy of the local
+   records or consensus tails. The k101 graph reader requires at least
+   102 bases after extension.
+
+Each intermediate FASTA has a matching `.info` file. Unjoined contigs
+retain their graph flags and multiplicity. A joined scaffold receives a
+single multiplicity, the mean of its component multiplicities weighted
+by original component lengths. This approximates coverage along a joined
+sequence. Read depth used to choose scaffold links is separate.
+
+On resume, Klong can reuse the previous graph and its local assembly when
+their checkpoints and inputs are available. Changing the intermediate
+scaffold settings reruns the affected transition and subsequent graphs.
+The original graph contigs are preserved.
+
+### Local assembly evidence
+
+All three presets enable local bridging with MetaHipMer2-style depth
+filtering for new runs. To apply these settings to an older run, use
+
+```sh
+klong --continue -o out --scaffold --scaffold-depth mhm2 --scaffold-bridge-local
+```
+
+Klong reuses a matching local assembly or generates `kN.scaffold.local.fa`
+from the last graph contigs. A local record identifies its parent by the
+local mapper's ordinal, which skips loops and contigs shorter than 200 nt.
+The strand identifies the end. Klong checks both orientations and requires
+an exact terminal overlap of at least 31 nt that occurs only once in the
+parent across both orientations. Contained records add nothing. Compatible
+tails contribute the longest extension. Conflicting tails are discarded.
+
+- With `--scaffold-bridge-local`, mapping and depth estimation use the
+  original contigs. Local records never enter the seed index or the graph
+  as separate sequences. They add no read votes. A link needs at least
+  three inward-facing pairs and at least two distinct mapped starts.
+  If the mate overhangs leave a gap, Klong tries compatible local
+  tails from one or both ends. The two sides must meet in a unique exact
+  overlap of at least 31 nt and pass the usual insert-size and graph checks.
+  If either end has a link resolved from reads alone, Klong excludes
+  competing local bridges at that end before the depth walk. Ambiguous
+  direct overlaps stay unresolved. Only the gap sequence of an accepted
+  join is inserted.
+  A surviving end keeps its evidence across rounds, including reversals.
+  Per-round logs list resolved spans and accepted local joins. These joins
+  are included in the span total.
+- With `--scaffold-extend-local`, Klong appends tails directly to a separate
+  `kN.extended.contigs.fa` before mapping. Each parent occurs once. The
+  original graph FASTA and `final.contigs.fa` are preserved in both modes.
+
+Local bridging is on by default and pre-extension is off. Enabling one
+disables the other, including on resume. Use `--no-scaffold-bridge-local`
+or `--no-scaffold-extend-local` to turn the corresponding mode off.
+`--no-local` disables both. The depth mode is selected separately.
+
+### Alignment depth
+
+With the default `--scaffold-depth mhm2`, Klong re-estimates mean alignment
+depth on the current sequences during every scaffolding round.
+`--scaffold-depth multiplicity` uses the graph FASTA's end multiplicities.
+To restore the previous behavior, use `--scaffold-depth multiplicity
+--no-scaffold-bridge-local`.
+
+In read-depth mode, a sparse index covers the interior as well as both ends.
+Interior alignments only contribute to depth. The mapper counts aligned
+bases once per placement, then divides by the sequence length. This uses
+one 64-bit accumulator per contig and reuses the bounded mapping batches.
+Interior seeds increase index memory. No per-base coverage array or alignment file is needed.
+
+Klong uses the MetaHipMer2 walk depth tolerance of 10% of the mean of the
+two depths, bounded between 5 and 15 coverage units. Walks start on contigs
+at least `--min-contig-len` bases long, longest first. Shorter contigs can
+still join a walk. A contig with depth above 10 cannot start a walk if its
+depth exceeds every neighbor and twice their mean. A search looks up to five
+levels ahead for a compatible flank and stops exploring a mismatched
+candidate below half the walk depth. Competing viable branches require a
+threefold lead in read support and a consistent reverse choice. Klong uses
+its own ungapped alignments, link evidence and overlap checks. In
+particular, a merged FLASH read contributes one observation across its
+aligned length. Results can differ from MetaHipMer2.
+
+### Link evidence
+
+This is a Klong implementation inspired by MetaHipMer2. Each round indexes
+sparse, outward-facing seeds within 512 bases of each end, maps reads in
+both orientations, and joins selected paths. The next round indexes the
+new sequences. `--scaffold-k-list` takes strictly decreasing odd seed lengths
+from 15 through 255 and defaults to `95,47,31`. These are mapping seeds.
+The rounds do not build another SdBG.
+
+- **Splints** come from individual reads, including FLASH products and either
+  mate, reaching across the junction. The mapper checks the full aligned
+  arms with an exact seed and at most one substitution per 50 aligned bases.
+  At least 31 bases must extend past each boundary. Overlapping contig bases
+  must agree exactly. Positive gaps require consistent length and a base
+  consensus from the bridging reads.
+- **Spans** come from inward-facing paired reads, including unmerged FLASH
+  mates. The mapper estimates insert length from same-contig pairs when
+  enough are available. It checks a proposed gap against the estimate and
+  requires a unique exact overlap of at least 31 bases between the ends,
+  including any supported mate tails. Unresolved gaps stay split. The
+  scaffolder never inserts placeholder Ns.
+- A link requires at least three supporting splints or three supporting
+  spans and distinct mapped starts. A pair contributes at most one vote.
+  Consensus bases need at least two votes and two-thirds agreement.
+  Conflicting gap lengths are rejected. In multiplicity mode,
+  branches, cycles and junctions with a greater than threefold difference
+  in known end multiplicities are left unjoined.
+  Repeats and closely related strains can still produce incorrect joins.
+  Use the contig FASTA for comparisons that require the original assembly.
+
+### Memory and logs
+
+One process shares the contig sequences and seed index across OpenMP workers.
+Reads are streamed from the packed library in batches of up to 65,536 reads
+with an 8 Mi-base target checked at pair boundaries. The graph retains
+support counts and bounded gap votes. Each end admits at most four candidate
+neighbors before it is excluded. No alignment file or full read collection
+is held in memory. Peak RAM scales with assembled sequence, indexed seeds
+and candidate links. Local bridging streams local records once and retains
+at most one compatible tail per parent end. It uses no additional seed
+index. The optional local extension step runs in a separate process. It
+groups local records by parent in memory and streams the parent
+FASTA, releasing each group after use. The graph-builder `--memory` setting
+does not cap scaffolding RAM. The workflow log reports per-round joins,
+bases filled and trimmed, final N50, elapsed seconds and peak process RSS
+in KiB.
 
 ## Initial Counting and Read Library
 
@@ -127,8 +306,9 @@ scratch directory; `--keep-tmp-files` keeps them after a successful run.
 
 Paired FASTQ input then runs through FLASH before `reads.lib.bin` is built. This is
 enabled by default (`--merge-pairs` remains accepted). Each pair contributes either
-one merged sequence, or its two unmerged mates as separate single-end sequences.
-The mates of a successfully merged pair are not added again. Single-end
+one merged sequence in a single-end library or its two unmerged mates in a
+paired-end library. Local assembly can use the mate relationship to recruit an
+unmerged read when its partner aligns near an eligible contig end. Single-end
 `-r` inputs also enter the binary library.
 
 Each paired library exports gzip FASTA under `OUT_DIR/tmp/flash/`:
@@ -139,10 +319,10 @@ Each paired library exports gzip FASTA under `OUT_DIR/tmp/flash/`:
 
 `assembly_inputs.json` lists nonempty exports used both for binary-library
 construction and for consensus mapping during extension and after the first
-flanking round. Empty exports
-are still valid gzip files, but are omitted from that list. `merged.json` separately
-lists merged exports for provenance, including empty ones. Consensus does not add
-the original `-r` libraries. All FLASH-derived binary libraries are marked single-end.
+flanking round. Empty gzip exports are omitted from that list. `merged.json`
+lists merged exports for provenance, including empty ones. The consensus and
+k-mer walk recruiters qualify each read by its own outward alignment.
+Minimap2 and Endmap consensus read the FLASH exports from the manifest.
 These exports/manifests survive normal cleanup, including with custom scratch.
 
 With multiple paired libraries, FLASH runs independent jobs concurrently. One
@@ -161,9 +341,10 @@ FLASH-based consensus; Lighter can still correct FASTQ. Use it for paired FASTA,
 which FLASH does not support.
 The built-in `--test` uses bundled FASTA libraries and skips FLASH.
 
-Incomplete older FLASH-enabled runs rebuild their exports, binary library, and
-downstream stages under the versioned preprocessing checkpoint. Completed runs
-remain completed on `--continue`; use a fresh output directory to rebuild them.
+When continuing an incomplete run, Klong reuses valid FLASH exports and
+rebuilds older packed libraries that stored unmerged mates separately. Assembly
+stages then run from the new packed library. Completed runs remain completed
+on `--continue`; use a fresh output directory to rebuild them.
 
 ## Workflow And Resume
 
@@ -179,25 +360,27 @@ klong -1 R1.fq.gz -2 R2.fq.gz --merge-pairs -o output \
 `--initial-k` accepts one odd k-mer size from 15 to 255. Extension and flanking
 lists must use odd values in the same range, in strictly increasing order
 with adjacent steps of at most 40. The initial assembly seeds the next phase.
-Each extension round uses streaming local assembly at its configured k, then
-builds and assembles an SdBG from the cut-out ends and the outward local
-extensions. With `--extension-consensus`, the graph also receives outward
-consensus extensions generated from the same source assembly using the FLASH
-read exports. Extension consensus is enabled by default. The resulting
-contigs seed the next extension round. The first flanking graph uses the
-pooled `.contigs.fa` files from the initial and extension SdBG assemblies.
-Enable `--pooled-flanking-consensus` to add consensus extensions built from
-their pooled ends at the first flanking k. The default is off.
-Between flanking SdBG rounds, Klong runs streaming
-local assembly. Flanking targets above k100 also receive iterative read edges.
-Final contigs are filtered and merged in C++ without shell pipelines.
+With the default mapper and paired-read FLASH exports, the joined initial
+contigs supply the first local assembly and the cut-out ends for the first
+extension graph. At later extension rounds, Klong supplies contig ends,
+anchored outward local assembly from `kN.local.fa`, and the separately
+computed consensus to the graph builder. With preset 2, the k81 pool
+combines the initial k61 SdBG contigs with the k21, k31, and k41 SdBG
+contigs. The pooled FASTA retains all lengths. The graph builder reads
+contigs with at least k + 1 bases.
+Enable `--pooled-flanking-consensus` to apply the selected end extension
+method to the pool before building the first flanking graph. The default is off.
+After the pooled graph, flanking rounds receive the previous local assembly
+as a separate graph input. Targets above k100 also receive iterative read
+edges from the main contigs. The usual final export uses the SdBG contig
+outputs and applies the minimum-length filter.
 
-The default `--endmap-flanking-consensus` generates consensus after each flanking
-assembly below k100 that has a following round. It maps reads to cut-outs
-from that assembly's ends and passes the consensus extensions to the next SdBG
-alongside the local assembly candidates. For preset 2, consensus from the
-assembled k81 contigs feeds k101. This option applies to local recruitment
-and Endmap. Changing either flanking consensus setting on continuation
+The default `--endmap-flanking-consensus` applies end extension below k100
+when there is a following flanking round. For preset 2, the k101 graph
+receives separate inputs for the k81 main contigs, local assembly, and
+consensus. The k-mer walk mode extends the main contigs and supplies local
+assembly separately. Changing either
+flanking consensus setting on continuation
 invalidates the flanking and final checkpoints and reuses earlier stages
 when their checkpoints are available.
 

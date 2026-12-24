@@ -32,7 +32,9 @@ class BaseAsyncSequenceReader {
     });
     batch_index_ ^= 1;
   }
-  void StopReading() { next_pkg_.wait(); }
+  void StopReading() {
+    if (next_pkg_.valid()) next_pkg_.wait();
+  }
   virtual void ReadOneBatch(package_type *pkg) = 0;
 
  private:

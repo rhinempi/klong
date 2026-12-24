@@ -30,6 +30,8 @@ namespace native {
 namespace {
 using Args = std::vector<std::string>;
 constexpr char kEndmapVersion[] = "endmap-v2";
+constexpr char kLocalWalkVersion[] = "local-end-walk-v5";
+constexpr char kPairedFlashLibraryCheckpoint[] = "read-library-flash-paired-v1";
 template <typename T> std::string number(T value) { std::ostringstream out; out << value; return out.str(); }
 std::vector<std::string> split(const std::string &value, char separator = ',') {
   std::vector<std::string> result; std::stringstream stream(value); std::string item;
@@ -78,7 +80,8 @@ struct Options {
   double merge_sort_memory = 128;
   double memory = 0.9, merge_similar = 0.95, prune_depth = 2,
          disconnect_ratio = 0.1, low_local_ratio = 0.2, flash_max_mismatch_density = 0.25;
-  int min_contig_len = 200, k_min = 21, k_max = 141, k_step = 10, min_count = 2,
+  int min_contig_len = 500, assembly_min_contig_len = 200,
+      k_min = 21, k_max = 141, k_step = 10, min_count = 2,
       max_tip_len = -1, bubble_level = 2, merge_len = 20, prune_level = 2,
       num_cpu_threads = 0, cleaning_rounds = 5, mem_flag = 1,
       flash_min_overlap = 10, flash_max_overlap = 65, flash_phred_offset = 33, flash_min_workers = 2;
@@ -88,13 +91,18 @@ struct Options {
        debug_assembly = false, merge_pairs = true, verbose = false, hw_accel = true;
   std::vector<int> k_list{21, 29, 39, 59, 79, 99, 119, 141};
   std::vector<int> initial_k_list, extension_k_list, flanking_k_list;
+  bool scaffold = true;
+  int scaffold_before_k = 0;
+  bool scaffold_extend_local = false, scaffold_bridge_local = true;
+  std::string scaffold_depth = "mhm2";
+  std::vector<int> scaffold_k_list{95, 47, 31};
   bool legacy_k_list = false;
   bool initial_k_list_set = false, flanking_k_list_set = false;
   bool flanking_consensus_only = true;
   bool local_extension = true;
   bool extension_sdbg = true;
   bool extension_consensus = true;
-  std::string extension_consensus_mapper = "local";
+  std::string extension_consensus_mapper = "local-consensus";
   int recruit_max_reads_per_end = 0;
   bool recruit_keep_all = false;
   std::string endmap_consensus_input = "stream";
@@ -131,6 +139,13 @@ struct Options {
 };
 Json saved_options(const Options &options) {
   Json saved = options;
+  saved["scaffold"] = options.scaffold;
+  saved["scaffold_before_k"] = options.scaffold_before_k;
+  saved["scaffold_depth"] = options.scaffold_depth;
+  saved["scaffold_extend_local"] = options.scaffold_extend_local;
+  saved["scaffold_bridge_local"] = options.scaffold_bridge_local;
+  saved["scaffold_k_list"] = options.scaffold_k_list;
+  saved["assembly_min_contig_len"] = options.assembly_min_contig_len;
   saved["local_extension"] = options.local_extension;
   saved["extension_sdbg"] = options.extension_sdbg;
   saved["extension_consensus"] = options.extension_consensus;
@@ -184,16 +199,16 @@ FLASH:
 
 Contig-end extension:
   --local-extension            Extend contig ends with local assembly, then assemble an SdBG [default]
-  --extension-consensus        Add read consensus to extension SdBGs [default with FLASH]
-  --no-extension-consensus     Use local assembly and SdBG without extension consensus
-  --extension-consensus-mapper local|endmap|minimap2  Mapper for extension consensus [local]
+  --extension-consensus        Add read-based contig-end extensions [default with FLASH]
+  --no-extension-consensus     Disable recruited graph walks and overhang consensus in extension
+  --extension-consensus-mapper local|local-consensus|endmap|minimap2  End extension method [local-consensus]
   --recruit-max-reads-per-end N  Cap local recruitment per end [0, unlimited per end]
   --recruit-keep-all           Disable the three-per-overlap-length recruitment limit
   --endmap-consensus-input stream|bam  Pipe Endmap SAM directly to refsort or retain a BAM checkpoint [stream]
-  --endmap-flanking-consensus   Carry consensus from flanking assemblies below k100 forward [default]
-  --no-endmap-flanking-consensus  Disable these later flanking consensus rounds
-  --pooled-flanking-consensus  Add consensus from pooled contig ends to the first flanking graph [off]
-  --no-pooled-flanking-consensus  Disable the first pooled flanking consensus
+  --endmap-flanking-consensus   Extend ends from flanking assemblies below k100 [default]
+  --no-endmap-flanking-consensus  Disable these later flanking end extensions
+  --pooled-flanking-consensus  Extend pooled contig ends before the first flanking graph [off]
+  --no-pooled-flanking-consensus  Disable end extension on the first pooled graph
   --no-debug-first-flanking-consensus  Skip first-round mapping when using Minimap2 consensus
   --no-local                   Disable read-based consensus and local assembly
 
@@ -220,7 +235,15 @@ Assembly:
   --merge-index fm|hash       Accepted for legacy option compatibility
   --merge-dedup bloom|sort    Accepted for legacy option compatibility
   --merge-sort-memory X       Reduced-edge sort record buffers in MiB [128]
-  --min-contig-len N           Final minimum contig length [200]
+  --min-contig-len N           Minimum exported contig and scaffold length [500 nt]
+  --scaffold, --no-scaffold    Build a separate scaffolds FASTA after contigging [on]
+  --scaffold-before-k N        Scaffold and extend ends by consensus before flanking k=N [0 off]
+  --scaffold-k-list LIST       Decreasing odd scaffold seed lengths [95,47,31]
+  --scaffold-depth MODE        Depth filter: mhm2 [default] or multiplicity
+  --scaffold-extend-local      Extend parents with matching local tails before scaffolding
+  --no-scaffold-extend-local   Skip local tail extension [default]
+  --scaffold-bridge-local      Use local sequence for read-supported gaps [default]
+  --no-scaffold-bridge-local   Skip local bridging
   --kmin-1pass --no-hw-accel
   --bubble-level N             Bubble cleaning intensity [2]
   --merge-level LENGTH,SIM     Complex bubble merging [20,0.95]
@@ -250,9 +273,11 @@ Resources and output:
 Use --initial-k to override the preset's initial assembly k. Extension and
 flanking follow their own lists with adjacent steps of at most 40.
 Phase-specific options override the shared list for that phase.
-Each extension round builds an SdBG from the cut-out ends and local extensions.
-With paired-read FLASH exports, local recruitment streams alignments directly
-to consensus, retaining up to three reads per end and overlap length.
+With paired-read FLASH exports, consensus recruitment keeps up to three reads
+per end and overlap length. The default local-consensus method joins the initial
+consensus tails to the contigs before local assembly. Later rounds pass consensus
+as a separate graph input. Use local to select k-mer walks. The first flanking
+graph uses a pool of the main contigs.
 BAM modes use bundled SAMtools by default.
 Flanking assembles the pooled contigs and uses read-local assembly between
 SdBG rounds. Flanking rounds above
@@ -316,6 +341,24 @@ Options parse(int argc, char **argv, Options opt = {}, bool warn_deprecated = tr
     else if (key == "-t" || key == "--num-cpu-threads") opt.num_cpu_threads = integer(value());
     else if (key == "-m" || key == "--memory") opt.memory = real(value());
     else if (key == "--min-contig-len") opt.min_contig_len = integer(value());
+    else if (key == "--scaffold") opt.scaffold = true;
+    else if (key == "--scaffold-before-k") opt.scaffold_before_k = integer(value());
+    else if (key == "--no-scaffold") opt.scaffold = false;
+    else if (key == "--scaffold-depth") opt.scaffold_depth = value();
+    else if (key == "--scaffold-extend-local") {
+      opt.scaffold_extend_local = true;
+      opt.scaffold_bridge_local = false;
+    }
+    else if (key == "--no-scaffold-extend-local") opt.scaffold_extend_local = false;
+    else if (key == "--scaffold-bridge-local") {
+      opt.scaffold_bridge_local = true;
+      opt.scaffold_extend_local = false;
+    }
+    else if (key == "--no-scaffold-bridge-local") opt.scaffold_bridge_local = false;
+    else if (key == "--scaffold-k-list") {
+      opt.scaffold_k_list.clear();
+      for (const auto &k : split(value())) opt.scaffold_k_list.push_back(integer(k));
+    }
     else if (key == "--count-backend") opt.count_backend = value();
     else if (key == "--min-count") opt.min_count = integer(value());
     else if (key == "--mem-flag") opt.mem_flag = integer(value());
@@ -468,11 +511,16 @@ struct EarlyTerminate { int k; };
 
 class Driver {
   enum class Phase { InitialAssembly, Extension, Flanking };
-  enum class ConsensusMapper { Minimap2, Endmap, Local };
+  enum class ConsensusMapper { Minimap2, Endmap, LocalConsensus, LocalWalk };
   ConsensusMapper extension_mapper() const {
     if (opt.extension_consensus_mapper == "endmap") return ConsensusMapper::Endmap;
-    if (opt.extension_consensus_mapper == "local") return ConsensusMapper::Local;
+    if (opt.extension_consensus_mapper == "local") return ConsensusMapper::LocalWalk;
+    if (opt.extension_consensus_mapper == "local-consensus") return ConsensusMapper::LocalConsensus;
     return ConsensusMapper::Minimap2;
+  }
+  bool uses_local_recruitment() const {
+    const auto mapper = extension_mapper();
+    return mapper == ConsensusMapper::LocalWalk || mapper == ConsensusMapper::LocalConsensus;
   }
   static bool local_assembly_round(Phase target_phase, int k) {
     return target_phase == Phase::Flanking && k > 100;
@@ -497,6 +545,10 @@ class Driver {
     return !opt.no_local && opt.local_extension && opt.extension_sdbg &&
         opt.extension_consensus && extension_mapper() != ConsensusMapper::Minimap2 &&
         !opt.extension_k_list.empty() && opt.merge_pairs && (!opt.pe1.empty() || !opt.pe12.empty());
+  }
+  bool joins_initial_consensus() const {
+    return extension_mapper() == ConsensusMapper::LocalConsensus && !opt.initial_k_list.empty() &&
+        can_stream_flanking_consensus();
   }
   bool use_streaming_flanking_consensus() const {
     return opt.endmap_flanking_consensus && can_stream_flanking_consensus();
@@ -531,6 +583,7 @@ class Driver {
   Json visited = Json::object();
   Phase assembly_phase = Phase::InitialAssembly;
   bool resume_valid = true;
+  bool scaffold_only = false;
   uint64_t host_mem = 0;
   std::vector<pid_t> producers;
   Args fifos;
@@ -555,6 +608,9 @@ class Driver {
     return opt.extension_k_list.empty() ? opt.flanking_k_list.front() : opt.extension_k_list.front();
   }
   std::string lib() const { return opt.temp_dir + "/reads.lib"; }
+  std::string flash_library_prefix(size_t i) const {
+    return opt.out_dir + "/tmp/flash/library." + number(i);
+  }
   std::string ends(int k) const {
     return opt.out_dir + "/tmp/" + phase() + "k" + number(k) + "/k" + number(k) + ".contig_ends.fa";
   }
@@ -565,6 +621,13 @@ class Driver {
   std::string checkpoints() const { return opt.out_dir + "/checkpoints.native.json"; }
   std::string final_path() const {
     return opt.out_dir + "/" + (opt.out_prefix.empty() ? "final" : opt.out_prefix) + ".contigs.fa";
+  }
+  std::string scaffold_path() const {
+    return opt.out_dir + "/" + (opt.out_prefix.empty() ? "final" : opt.out_prefix) + ".scaffolds.fa";
+  }
+  bool finished() const {
+    return exists(opt.out_dir + "/done") && exists(final_path()) &&
+           (!opt.scaffold || exists(scaffold_path()));
   }
   void log(const std::string &message, bool console = true) {
     std::time_t now = std::time(nullptr); std::tm stamp; localtime_r(&now, &stamp);
@@ -606,7 +669,7 @@ class Driver {
     const bool endmap = opt.local_extension && opt.extension_sdbg && opt.extension_consensus &&
         extension_mapper() == ConsensusMapper::Endmap;
     const bool recruit = opt.local_extension && opt.extension_sdbg && opt.extension_consensus &&
-        extension_mapper() == ConsensusMapper::Local;
+        uses_local_recruitment();
     const bool extension_consensus = !recruit && (endmap ? opt.endmap_consensus_input == "bam" : opt.samtools_consensus) &&
         (!opt.local_extension || opt.extension_consensus) &&
         opt.extension_k_list.size() > (initial_seed ? 0u : 1u);
@@ -722,9 +785,29 @@ class Driver {
           throw Error(name + " must increase strictly, with adjacent difference <=" + number(max_step));
       }
     };
+    if (opt.no_local) {
+      opt.scaffold_bridge_local = false;
+      opt.scaffold_extend_local = false;
+    }
+    if (opt.scaffold_depth != "multiplicity" && opt.scaffold_depth != "mhm2")
+      throw Error("--scaffold-depth must be multiplicity or mhm2");
+    if (opt.scaffold_k_list.empty()) throw Error("--scaffold-k-list cannot be empty");
+    int last_seed = 256;
+    for (int k : opt.scaffold_k_list) {
+      if (k < 15 || k >= last_seed || k % 2 == 0)
+        throw Error("--scaffold-k-list requires strictly decreasing odd values in [15,255]");
+      last_seed = k;
+    }
     check_list(opt.initial_k_list, "initial assembly k", 28);
     check_list(opt.extension_k_list, "extension-k-list", 40);
     check_list(opt.flanking_k_list, "flanking-k-list", 40);
+    if (opt.scaffold_before_k) {
+      const auto &ks = opt.flanking_k_list;
+      if (ks.size() < 2 || std::find(ks.begin() + 1, ks.end(), opt.scaffold_before_k) == ks.end())
+        throw Error("--scaffold-before-k needs a non-first k in --flanking-k-list");
+      if (!can_stream_flanking_consensus() || extension_mapper() == ConsensusMapper::LocalWalk)
+        throw Error("--scaffold-before-k needs paired FLASH inputs, extension SdBG and local-consensus or endmap");
+    }
     if (!opt.extension_k_list.empty()) {
       if (opt.flanking_stitched_anchors)
         throw Error("--extension-k-list cannot be used with --flanking-stitched-anchors");
@@ -739,10 +822,11 @@ class Driver {
       throw Error("Anchor matching options require --flanking-stitched-anchors or --initial-end-anchors");
     if (opt.anchor_min_identity && (!opt.flanking_stitched_anchors || opt.anchor_graph_thread || opt.anchor_max_mismatches >= 0))
       throw Error("--anchor-min-identity requires raw --flanking-stitched-anchors without --anchor-max-mismatches");
-    if (opt.min_count <= 0 || opt.min_contig_len < 0) throw Error("Invalid minimum count/contig length");
+    if (opt.min_count <= 0 || opt.min_contig_len < 0 || opt.assembly_min_contig_len < 0)
+      throw Error("Invalid minimum count/contig length");
     if (opt.extension_consensus_mapper != "minimap2" && opt.extension_consensus_mapper != "endmap" &&
-        opt.extension_consensus_mapper != "local")
-      throw Error("--extension-consensus-mapper must be minimap2, endmap, or local");
+        !uses_local_recruitment())
+      throw Error("--extension-consensus-mapper must be local, local-consensus, endmap, or minimap2");
     if (opt.recruit_max_reads_per_end < 0)
       throw Error("--recruit-max-reads-per-end must be nonnegative");
     if (opt.endmap_consensus_input != "stream" && opt.endmap_consensus_input != "bam")
@@ -783,11 +867,12 @@ class Driver {
       }
     return result;
   }
-  enum class Rebuild { None, Final, Flanking, Extension, Assembly, FirstGraph, Counts, Merge, Reads };
+  enum class Rebuild { None, Scaffold, Final, ScaffoldInput, Flanking, Extension, Assembly, FirstGraph, Counts, Merge, Reads };
   static int standalone_minimum(const Options &options) {
     const int k = options.flanking_k_list.back();
-    if (options.max_tip_len >= 0) return std::max(options.max_tip_len + k - 1, options.min_contig_len);
-    return std::max(std::min(k * 3 - 1, int(options.min_contig_len * 1.5)), options.min_contig_len);
+    const int assembly_min = options.assembly_min_contig_len;
+    if (options.max_tip_len >= 0) return std::max(options.max_tip_len + k - 1, assembly_min);
+    return std::max(std::min(k * 3 - 1, int(assembly_min * 1.5)), assembly_min);
   }
   static int initial_anchor_length(const Options &options) {
     return std::max({100, options.flanking_k_list.back(), options.initial_k_list.back(),
@@ -812,7 +897,7 @@ class Driver {
       return Rebuild::Counts;
     const bool anchor_options = changed({"anchor_graph_report", "anchor_graph_thread",
                                          "anchor_min_identity", "anchor_max_mismatches"});
-    if (changed({"min_contig_len", "max_tip_len", "bubble_level", "merge_len", "merge_similar", "prune_level",
+    if (changed({"assembly_min_contig_len", "max_tip_len", "bubble_level", "merge_len", "merge_similar", "prune_level",
                  "prune_depth", "cleaning_rounds", "disconnect_ratio", "low_local_ratio", "initial_end_anchors"}) ||
         previous.flanking_k_list.empty() || standalone_minimum(previous) != standalone_minimum(opt) ||
         (initial && opt.initial_end_anchors &&
@@ -822,7 +907,7 @@ class Driver {
         (extension && changed({"flanking_consensus_only", "no_local", "local_extension",
                                 "extension_sdbg", "extension_consensus", "samtools_consensus"})) ||
         (extension && opt.extension_consensus && changed({"extension_consensus_mapper"})) ||
-        (extension && opt.extension_consensus && extension_mapper() == ConsensusMapper::Local &&
+        (extension && opt.extension_consensus && uses_local_recruitment() &&
          changed({"recruit_max_reads_per_end", "recruit_keep_all"})) ||
         (extension && opt.extension_consensus && opt.extension_consensus_mapper == "endmap" &&
          changed({"endmap_consensus_input"})))
@@ -832,7 +917,14 @@ class Driver {
                  "local_extension", "samtools_consensus", "endmap_flanking_consensus", "pooled_flanking_consensus"}) ||
         ((extension || initial) && !opt.no_local && changed({"no_debug_first_flanking_consensus"})))
       return extension || initial ? Rebuild::Flanking : Rebuild::Assembly;
-    return changed({"out_prefix"}) ? Rebuild::Final : Rebuild::None;
+    if (changed({"scaffold_before_k"}) ||
+        (opt.scaffold_before_k && changed({"scaffold_k_list", "scaffold_depth", "scaffold_bridge_local",
+                                           "scaffold_extend_local", "min_contig_len"})))
+      return Rebuild::ScaffoldInput;
+    if (changed({"out_prefix", "min_contig_len"})) return Rebuild::Final;
+    return changed({"scaffold", "scaffold_k_list", "scaffold_depth", "scaffold_extend_local",
+                    "scaffold_bridge_local"})
+               ? Rebuild::Scaffold : Rebuild::None;
   }
   void invalidate_checkpoints(Rebuild from) {
     const auto starts = [](const std::string &key, const char *prefix) { return key.find(prefix) == 0; };
@@ -844,7 +936,8 @@ class Driver {
       bool keep = false;
       if (from != Rebuild::Reads && key == lighter_checkpoint()) keep = true;
       else if (from != Rebuild::Reads && from != Rebuild::Merge &&
-               (key == "read-library" || key == "flash-assembly-inputs-v2")) keep = true;
+               (key == "read-library" || key == kPairedFlashLibraryCheckpoint ||
+                key == "flash-assembly-inputs-v2")) keep = true;
       else if (from == Rebuild::FirstGraph) keep = !flanking && starts(stage, "count-k");
       else if (from == Rebuild::Assembly)
         keep = !flanking && (starts(stage, "count-k") || starts(stage, "reduce-counted-") ||
@@ -852,7 +945,12 @@ class Driver {
                stage == "first-one-pass");
       else if (from == Rebuild::Extension) keep = !flanking && !extension && !starts(stage, "final-contigs-");
       else if (from == Rebuild::Flanking) keep = !flanking && !starts(stage, "final-contigs-");
+      // Each route has distinct iterate and graph keys. The first missing
+      // checkpoint invalidates the remainder, including downstream k values.
+      else if (from == Rebuild::ScaffoldInput)
+        keep = !starts(stage, "final-contigs-") && !starts(stage, "scaffold-input-");
       else if (from == Rebuild::Final) keep = !starts(stage, "final-contigs-");
+      else if (from == Rebuild::Scaffold) keep = !starts(stage, "final-contigs-scaffold-");
       if (keep) ++it;
       else it = completed.erase(it);
     }
@@ -876,11 +974,24 @@ class Driver {
         if (!saved_run.contains(field.first) && saved_run.contains(field.second))
           saved_run[field.first] = saved_run.at(field.second);
       previous = saved_run.get<Options>();
+      previous.scaffold = saved_run.value("scaffold", false);
+      previous.scaffold_before_k = saved_run.value("scaffold_before_k", 0);
+      // Runs predating the depth option used graph multiplicity.
+      previous.scaffold_depth = saved_run.value("scaffold_depth", std::string("multiplicity"));
+      previous.scaffold_extend_local = saved_run.value("scaffold_extend_local", false);
+      previous.scaffold_bridge_local = saved_run.value("scaffold_bridge_local", false);
+      previous.scaffold_k_list = saved_run.value("scaffold_k_list", previous.scaffold_k_list);
+      // Older checkpoints shared one minimum for graph assembly and FASTA export.
+      previous.min_contig_len = saved_run.value("min_contig_len", 200);
+      previous.assembly_min_contig_len =
+          saved_run.value("assembly_min_contig_len", previous.min_contig_len);
       previous.count_backend = saved_run.value("count_backend", std::string("legacy"));
       previous.local_extension = saved_run.value("local_extension", false);
       previous.extension_sdbg = saved_run.value("extension_sdbg", !previous.local_extension);
       previous.extension_consensus = saved_run.value("extension_consensus", false);
       previous.extension_consensus_mapper = saved_run.value("extension_consensus_mapper", std::string("minimap2"));
+      if (previous.extension_consensus_mapper == "local" && !saved_run.contains("local_end_walk_version"))
+        previous.extension_consensus_mapper = "local-consensus";
       previous.recruit_max_reads_per_end = saved_run.value("recruit_max_reads_per_end", 0);
       previous.recruit_keep_all = saved_run.value("recruit_keep_all", false);
       previous.endmap_flanking_consensus = saved_run.value("endmap_flanking_consensus", false);
@@ -964,6 +1075,17 @@ class Driver {
           saved_run.value("extension_endmap_version", std::string()) != kEndmapVersion)
         rebuild = std::max(rebuild, Rebuild::Extension);
     }
+    if (extension_mapper() == ConsensusMapper::LocalWalk) {
+      saved["local_end_walk_version"] = kLocalWalkVersion;
+      if (opt.continue_mode && can_stream_flanking_consensus() &&
+          saved_run.value("local_end_walk_version", std::string()) != kLocalWalkVersion)
+        rebuild = std::max(rebuild, Rebuild::Extension);
+    }
+    if (joins_initial_consensus()) {
+      saved["joined_initial_consensus"] = true;
+      if (opt.continue_mode && !saved_run.value("joined_initial_consensus", false))
+        rebuild = std::max(rebuild, Rebuild::Extension);
+    }
     const bool removing_legacy_mercy = opt.continue_mode && !saved_run.value("no_mercy", true);
     if (removing_legacy_mercy) {
       // Shared schedules could add mercy edges to the initial graph in either build mode.
@@ -984,8 +1106,9 @@ class Driver {
       }
       rebuild = std::max(rebuild, rebuild_first_graph ? Rebuild::FirstGraph : Rebuild::Flanking);
     }
-    if (!opt.continue_mode || rebuild != Rebuild::None ||
-        !exists(opt.out_dir + "/done") || !exists(final_path()))
+    scaffold_only = opt.continue_mode && exists(opt.out_dir + "/done") && exists(final_path()) &&
+        (rebuild == Rebuild::Scaffold || (rebuild == Rebuild::None && opt.scaffold && !exists(scaffold_path())));
+    if (!scaffold_only && (!opt.continue_mode || rebuild != Rebuild::None || !finished()))
       check_samtools();
     if (!opt.continue_mode) remove_file(checkpoints());
     mkdirs(opt.temp_dir); mkdirs(contig_dir()); mkdirs(opt.out_dir + "/tmp");
@@ -1104,7 +1227,9 @@ class Driver {
   }
   void library() {
     const auto &pe1 = reads.pe1, &pe2 = reads.pe2, &pe12 = reads.pe12, &se = reads.se;
-    checkpoint("read-library", {lib() + ".bin", lib() + ".lib_info"}, [&]() {
+    const bool with_flash = opt.merge_pairs && (!pe1.empty() || !pe12.empty());
+    checkpoint(with_flash ? kPairedFlashLibraryCheckpoint : "read-library",
+               {lib() + ".bin", lib() + ".lib_info"}, [&]() {
       input_workspace = temporary_directory("/tmp/klong-input-");
       std::ostringstream descriptor;
       auto add = [&](const std::string &path, const std::string &type, size_t index) {
@@ -1130,11 +1255,26 @@ class Driver {
         return converted;
       };
       try {
-        if (opt.merge_pairs && (!pe1.empty() || !pe12.empty())) {
-          Args inputs = read_json(opt.out_dir + "/tmp/flash/assembly_inputs.json").get<Args>();
+        if (with_flash) {
+          const auto inputs = read_json(opt.out_dir + "/tmp/flash/assembly_inputs.json").get<Args>();
           if (inputs.empty() && se.empty()) throw Error("FLASH produced no reads for the assembly library");
-          for (size_t i = 0; i < inputs.size(); ++i)
-            descriptor << inputs[i] << "\nse " << add(inputs[i], "flash", i) << '\n';
+          const auto has_reads = [&](const std::string &path) {
+            return std::find(inputs.begin(), inputs.end(), path) != inputs.end();
+          };
+          for (size_t i = 0; i < pe1.size() + pe12.size(); ++i) {
+            const auto prefix = flash_library_prefix(i);
+            const auto merged = prefix + ".merged.fa.gz";
+            if (has_reads(merged))
+              descriptor << merged << "\nse " << add(merged, "flash-merged", i) << '\n';
+            const auto mate1 = prefix + ".unmerged.1.fa.gz";
+            const auto mate2 = prefix + ".unmerged.2.fa.gz";
+            const bool has_mates = has_reads(mate1);
+            if (has_mates != has_reads(mate2))
+              throw Error("Missing unmerged FLASH mate file for " + prefix);
+            if (has_mates)
+              descriptor << mate1 << ',' << mate2 << "\npe " << add(mate1, "flash-mate1", i)
+                         << ' ' << add(mate2, "flash-mate2", i) << '\n';
+          }
         } else {
           for (size_t i = 0; i < pe12.size(); ++i)
             descriptor << pe12[i] << "\ninterleaved " << add(pe12[i], "pe12", i) << '\n';
@@ -1206,7 +1346,7 @@ class Driver {
     std::string assembly_manifest = directory + "/assembly_inputs.json";
     const size_t libraries = pe1.size() + pe12.size();
     const auto unmerged_output = [&](size_t i, int mate) {
-      return directory + "/library." + number(i) + ".unmerged." + number(mate) + ".fa.gz";
+      return flash_library_prefix(i) + ".unmerged." + number(mate) + ".fa.gz";
     };
     const auto library_inputs = [&](size_t i) {
       return i >= pe1.size() ? Args{pe12[i - pe1.size()]} : Args{pe1[i], pe2[i]};
@@ -1221,7 +1361,7 @@ class Driver {
       return args;
     };
     Args outputs;
-    for (size_t i = 0; i < libraries; ++i) outputs.push_back(directory + "/library." + number(i) + ".merged.fa.gz");
+    for (size_t i = 0; i < libraries; ++i) outputs.push_back(flash_library_prefix(i) + ".merged.fa.gz");
     Args expected = outputs; expected.push_back(manifest); expected.push_back(assembly_manifest);
     for (size_t i = 0; i < libraries; ++i)
       for (int mate = 1; mate <= 2; ++mate)
@@ -1497,7 +1637,8 @@ class Driver {
     const std::string stage = std::string(!anchor_output.empty() ? "assemble-anchor-unitigs-k" :
                                           in_initial_assembly ? "assemble-reverse-reduction-k" : "assemble-k") + number(k);
     double tip = opt.max_tip_len;
-    if (tip == -1 && k * 3 - 1 > opt.min_contig_len * 1.5) tip = std::max(1.0, opt.min_contig_len * 1.5 + 1 - k);
+    const double tip_limit = opt.assembly_min_contig_len * 1.5;
+    if (tip == -1 && k * 3 - 1 > tip_limit) tip = std::max(1.0, tip_limit + 1 - k);
     Args args{"assemble", "-s", input, "-o", prefix,
               "--min_standalone", number(standalone_minimum(opt)), "--prune_level", number(opt.prune_level),
               "--merge_len", number(opt.merge_len), "--merge_similar", number(opt.merge_similar),
@@ -1652,6 +1793,47 @@ class Driver {
     }
     log("Contig ends from " + label + ": " + number(whole) + " whole, " + number(divided) + " split");
   }
+  Args recruitment_options(const std::string &mode, const std::string &reference,
+                           const std::string &output) const {
+    Args args{mode, "-c", reference, "-l", lib(), "-t", number(opt.num_cpu_threads),
+              "-o", output, "--max_reads_per_end", number(opt.recruit_max_reads_per_end)};
+    if (opt.recruit_keep_all) args.push_back("--recruit_keep_all");
+    return args;
+  }
+  std::string walk_contigs(int from, int to, const std::string &input, const std::string &output,
+                           bool pooled = false, bool initial = false) {
+    const auto manifest = opt.out_dir + "/tmp/flash/assembly_inputs.json";
+    if (!opt.merge_pairs || !exists(manifest) || read_json(manifest).empty()) return input;
+    const auto directory = parent(ends(to)) + (initial ? "/initial-local-walk" : "/local-walk");
+    const auto reference = directory + "/ends.fa";
+    const auto walks = directory + "/walks.tsv";
+    const auto stage = std::string(kLocalWalkVersion) + (initial ? "-initial-k" : "-k") +
+                       number(from) + "-to-k" + number(to);
+    checkpoint(stage, {output, output + ".info", walks}, [&]() {
+      mkdirs(directory);
+      mkdirs(parent(output));
+      write_walk_reference(input, reference, kFlankingAnchorEndLength);
+      try {
+        if (size(reference)) {
+          Args args{"local"};
+          const auto params = recruitment_options("--recruit_walk", reference, walks + ".tmp");
+          args.insert(args.end(), params.begin(), params.end());
+          const auto target = pooled ? "pooled contig ends" : "k = " + number(from) + " contig ends";
+          core(args, "Recruit packed reads to " + target + " for local k-mer walks before k = " +
+                     number(to), true);
+        } else {
+          atomic_text(walks + ".tmp", "");
+        }
+        apply_end_walks(input, walks + ".tmp", output, kFlankingAnchorEndLength);
+        replace(walks + ".tmp", walks);
+      } catch (...) {
+        remove_file(walks + ".tmp");
+        remove_file(output + ".tmp");
+        throw;
+      }
+    });
+    return output;
+  }
   void consensus_local(int k, int to, const std::string &source, const std::string &reference,
                        const std::string &output, const std::string &stage = "",
                        ConsensusMapper mapper_kind = ConsensusMapper::Minimap2, bool pooled = false) {
@@ -1671,14 +1853,11 @@ class Driver {
       if (queries.empty() || !size(reference)) { atomic_text(output, ""); atomic_text(output + ".info", "0 0\n"); return; }
       std::string mapping = parent(reference) + "/flank_mapping"; mkdirs(mapping);
       const bool endmap = mapper_kind == ConsensusMapper::Endmap;
-      const bool recruit = mapper_kind == ConsensusMapper::Local;
+      const bool recruit = mapper_kind == ConsensusMapper::LocalConsensus;
       Args params{"-x", "sr", "-a", "-Y", "--secondary=no", "--frag=no", "--sam-outward-only",
                   "-t", number(opt.num_cpu_threads), "-I", "55G"};
       if (endmap) params = {"-t", number(opt.num_cpu_threads)};
-      if (recruit)
-        params = {"--recruit_sam", "-c", reference, "-l", lib(), "-t", number(opt.num_cpu_threads),
-                  "-o", mapping + "/recruit", "--max_reads_per_end", number(opt.recruit_max_reads_per_end)};
-      if (recruit && opt.recruit_keep_all) params.push_back("--recruit_keep_all");
+      if (recruit) params = recruitment_options("--recruit_sam", reference, mapping + "/recruit");
       Json configuration{{"version", MM_VERSION}, {"parameters", params}, {"reference", signature(reference)},
                          {"reference_order", "sequence-end-header-v1"}};
       if (endmap) configuration["version"] = kEndmapVersion;
@@ -1805,19 +1984,24 @@ class Driver {
       replace(output + ".tmp", output); replace(output + ".info.tmp", output + ".info");
     });
   }
+  enum class LocalAssemblyMode { Flanking, Extension, Scaffold };
   void assemble_local(int from, int to, const std::string &source, const std::string &output,
-                      bool extend_ends = false) {
-    const std::string stage = extend_ends ? "extend-contig-ends-k" : "read-local-assembly-k";
-    checkpoint(stage + number(from) + "-to-k" + number(to), {output, output + ".info"}, [&]() {
+                      LocalAssemblyMode mode = LocalAssemblyMode::Flanking) {
+    const bool extension = mode == LocalAssemblyMode::Extension;
+    const bool scaffolding = mode == LocalAssemblyMode::Scaffold;
+    const std::string stage = scaffolding ? "final-contigs-scaffold-local-" :
+                              extension ? "extend-contig-ends-" : "read-local-assembly-";
+    checkpoint(stage + "k" + number(from) + "-to-k" + number(to), {output, output + ".info"}, [&]() {
       const auto tmp = output + ".tmp";
       remove_file(tmp);
       remove_file(tmp + ".info");
       try {
         Args args{"local", "-c", source, "-l", lib(), "-t", number(opt.num_cpu_threads),
                   "-o", tmp, "--kmax", number(to)};
-        if (extend_ends)
+        if (extension)
           args.insert(args.end(), {"--extend_ends", "--kmin", number(to), "--min_contig_len", "75"});
-        core(args, std::string(extend_ends ? "Local assembly for extension k = " : "Local assembly for flanking k = ") +
+        core(args, std::string(scaffolding ? "Local assembly for scaffolding k = " :
+                               extension ? "Local assembly for extension k = " : "Local assembly for flanking k = ") +
              number(to) + " from k = " + number(from));
         replace(tmp, output);
         replace(tmp + ".info", output + ".info");
@@ -1835,7 +2019,7 @@ class Driver {
       mkdirs(parent(reference));
       write_local_extension_ends(input, reference, kFlankingAnchorEndLength);
     });
-    assemble_local(from, to, reference, output, true);
+    assemble_local(from, to, reference, output, LocalAssemblyMode::Extension);
   }
   std::string cut_out_consensus(int from, int to, const std::string &source,
                                 const std::string &stage, ConsensusMapper mapper, bool pooled = false) {
@@ -1880,15 +2064,72 @@ class Driver {
            "Extract iterative edges from k = " + number(from) + " to " + number(to));
     });
   }
+  void run_scaffolder(const Args &inputs, const std::string &local, const std::string &output,
+                      bool graph_input) {
+    Args command{"--native-scaffold", lib(), output, number(opt.min_contig_len),
+                 number(opt.num_cpu_threads), Json(opt.scaffold_k_list).dump()};
+    if (opt.scaffold_depth == "mhm2") command.push_back("--mhm2-depth");
+    if (graph_input) command.push_back("--graph-input");
+    if (opt.scaffold_bridge_local) {
+      log("Use local assembly for scaffold bridges from " + local);
+      command.insert(command.end(), {"--local-bridges", local});
+    }
+    command.insert(command.end(), inputs.begin(), inputs.end());
+    log("command " + executable + " " + Json(command).dump(), false);
+    run(executable, command, [&](const std::string &line) { log(line); });
+  }
+  void join_consensus(int from, const std::string &source, const std::string &extensions,
+                      const std::string &output, const std::string &stage, bool scaffold) {
+    checkpoint(stage, {output, output + ".info"}, [&]() {
+      try {
+        const auto stats = apply_end_consensus(source, extensions, output, kFlankingAnchorEndLength);
+        log(std::string(scaffold ? "Join scaffold consensus to k = " : "Join initial consensus to k = ") +
+            number(from) + (scaffold ? " scaffolds: " : " contigs: ") + number(stats.extended) +
+            " contigs extended by " + number(stats.bases_added) + " bp");
+      } catch (...) {
+        remove_file(output + ".tmp");
+        throw;
+      }
+    });
+  }
+  std::string scaffold_consensus(int from, int to, const std::string &source,
+                                 const std::string &transition) {
+    auto parents = source + ".contigs.fa";
+    const auto local = source + ".local.fa";
+    if (opt.scaffold_bridge_local || opt.scaffold_extend_local)
+      assemble_local(from, to, parents, local);
+    if (opt.scaffold_extend_local) {
+      const auto extended = source + ".pre-scaffold.contigs.fa";
+      checkpoint("scaffold-input-extend-" + transition, {extended, extended + ".info"}, [&]() {
+        run(executable, {"--native-extend-local", parents, local, extended},
+            [&](const std::string &line) { log(line); });
+      });
+      parents = extended;
+    }
+    const auto scaffolds = source + ".scaffolds.fa";
+    checkpoint("scaffold-input-build-" + transition, {scaffolds, scaffolds + ".info"}, [&]() {
+      log("Scaffold k = " + number(from) + " before the k = " + number(to) + " graph");
+      run_scaffolder({parents}, local, scaffolds, true);
+    });
+    const auto extensions = cut_out_consensus(from, to, scaffolds, "scaffold", extension_mapper());
+    const auto joined = source + ".scaffold.consensus.contigs.fa";
+    join_consensus(from, scaffolds, extensions, joined, "scaffold-input-join-" + transition, true);
+    return joined;
+  }
   enum class CutOutStage { Ends, Pool, Whole };
   void cut_out_transition(int from, int to, const std::string &source, bool seeding,
                           Args &earlier_assemblies, CutOutStage stage) {
     const bool follow_pool = stage == CutOutStage::Whole;
+    const bool scaffold_input = follow_pool && assembly_phase == Phase::Flanking &&
+                                to == opt.scaffold_before_k;
     const bool pooled_consensus = stage == CutOutStage::Pool && seeding &&
         first_flanking_round(assembly_phase, to) && use_pooled_flanking_consensus();
     const bool with_local = use_local_input(assembly_phase, to);
     const bool local_ends = assembly_phase == Phase::Extension && opt.local_extension &&
                             opt.extension_sdbg && !opt.no_local;
+    const auto mapper = extension_mapper();
+    const bool walk = mapper == ConsensusMapper::LocalWalk;
+    const bool follow_pool_extension = follow_pool && from < 100 && use_streaming_flanking_consensus();
     const std::string output = graph(to), original = source + ".contigs.fa";
     const std::string transition = "k" + number(from) + "-to-k" + number(to);
     std::string backbone, local_input, consensus_input;
@@ -1904,8 +2145,12 @@ class Driver {
         local_input = combined + ".local.fa";
         prepare_local(assembly_phase, from, to, backbone, ends(to), local_input, "cut-out-pool-");
       }
-      if (pooled_consensus)
-        consensus_input = cut_out_consensus(from, to, backbone, "pooled-flanking", extension_mapper(), true);
+      if (pooled_consensus && !walk)
+        consensus_input = cut_out_consensus(from, to, backbone, "pooled-flanking", mapper, true);
+    } else if (scaffold_input) {
+      // Local sequences support bridges only. The joined FASTA already
+      // contains the outward consensus, so do not feed either input twice.
+      backbone = scaffold_consensus(from, to, source, transition);
     } else if (follow_pool) {
       backbone = original;
       if (with_local) {
@@ -1913,11 +2158,19 @@ class Driver {
         prepare_local(assembly_phase, from, to, backbone, ends(to), local_input, "cut-out-last-");
       }
     } else {
+      auto cut_out_source = original;
       if (local_ends) {
         local_input = source + ".local.fa";
-        extend_contig_ends(from, to, original, local_input);
-        if (opt.extension_consensus)
-          consensus_input = cut_out_consensus(from, to, original, "extension", extension_mapper());
+        if (seeding && joins_initial_consensus()) {
+          const auto extensions = cut_out_consensus(from, to, original, "extension", mapper);
+          cut_out_source = source + ".consensus.extend.contigs.fa";
+          join_consensus(from, original, extensions, cut_out_source, "join-initial-consensus-" + transition, false);
+          assemble_local(from, to, cut_out_source, local_input, LocalAssemblyMode::Extension);
+        } else {
+          extend_contig_ends(from, to, original, local_input);
+          if (opt.extension_consensus && !walk)
+            consensus_input = cut_out_consensus(from, to, original, "extension", mapper);
+        }
       } else if (with_local) {
         local_input = source + ".local.fa";
         const auto k = "k" + number(from);
@@ -1928,24 +2181,26 @@ class Driver {
       backbone = source + ".end-contigs.fa";
       const auto archive = source + ".cut-out.contigs.fa";
       checkpoint("cut-out-backbone-" + transition, {backbone, backbone + ".info", archive, archive + ".info"}, [&]() {
-        auto saved = write_flanking_cut_out(original, backbone, archive, kFlankingAnchorEndLength);
+        auto saved = write_flanking_cut_out(cut_out_source, backbone, archive, kFlankingAnchorEndLength);
         log("Save " + number(saved) + " full cut-out contigs before " +
             (assembly_phase == Phase::Extension ? "extension" : "flanking") + " k = " + number(to));
       });
       earlier_assemblies.push_back(original);
     }
 
-    if (follow_pool && from < 100 && use_streaming_flanking_consensus())
-      consensus_input = cut_out_consensus(from, to, original, "flanking", extension_mapper());
-
+    if (follow_pool_extension && !walk && !scaffold_input)
+      consensus_input = cut_out_consensus(from, to, original, "flanking", mapper);
     const bool with_iterative_edges = use_iterative_edges(assembly_phase, from, to, seeding);
     if (with_iterative_edges)
-      iterate(from, to, backbone, "", follow_pool ? "iterate-cut-out-last-k" : "iterate-cut-out-k");
+      iterate(from, to, backbone, "", scaffold_input ? "scaffold-input-iterate-k" :
+                                      follow_pool ? "iterate-cut-out-last-k" : "iterate-cut-out-k");
     auto key = (local_ends ? (!consensus_input.empty() ? "cut-out-local-and-consensus-extension-graph-" :
                                                        "cut-out-local-extension-graph-") :
                             follow_pool ? "cut-out-last-graph-" : "cut-out-graph-") + transition;
     if (follow_pool && !consensus_input.empty()) key += "-with-endmap-consensus";
-    checkpoint(graph_checkpoint(key, assembly_phase, to, pooled_consensus), {output + ".sdbg_info"}, [&]() {
+    key = scaffold_input ? "scaffold-input-graph-" + transition :
+                           graph_checkpoint(key, assembly_phase, to, pooled_consensus);
+    checkpoint(key, {output + ".sdbg_info"}, [&]() {
       Args args{"seq2sdbg"};
       auto common = graph_options(to, output, from);
       args.insert(args.end(), common.begin(), common.end());
@@ -1964,7 +2219,92 @@ class Driver {
     const auto stage = to == pool_k ? CutOutStage::Pool : to == ks.back() ? CutOutStage::Whole : CutOutStage::Ends;
     cut_out_transition(from, to, source, seeding, earlier_assemblies, stage);
   }
+
+  void assemble_contig_graph(int from, int to, const std::string &input,
+                             const std::string &local_input, bool seeding = false) {
+    const auto output = graph(to);
+    const bool with_iterative_edges = use_iterative_edges(assembly_phase, from, to, seeding);
+    if (with_iterative_edges) iterate(from, to, input, "", "iterate-updated-contigs-k");
+    const auto stage = "contig-graph-k" + number(from) + "-to-k" + number(to);
+    checkpoint(stage, {output + ".sdbg_info"}, [&]() {
+      Args args{"seq2sdbg"};
+      auto common = graph_options(to, output, from);
+      args.insert(args.end(), common.begin(), common.end());
+      if (with_iterative_edges) args.insert(args.end(), {"--input_prefix", output});
+      args.insert(args.end(), {"--contig", input});
+      if (!local_input.empty()) args.insert(args.end(), {"--local_contig", local_input});
+      core(args, "Build " + std::string(assembly_phase == Phase::Extension ? "extension" : "flanking") +
+                 " SdBG from contigs for k = " + number(to));
+    });
+    assemble(to, output);
+  }
+
+  int run_walk_workflow(int current, bool initial_seed) {
+    Args earlier;
+    auto source = contig(current);
+    auto working = source + ".contigs.fa";
+    const auto &extension = opt.extension_k_list;
+    assembly_phase = Phase::Extension;
+    if (initial_seed) {
+      working = walk_contigs(current, extension.front(), working, source + ".kwalk.extend.contigs.fa", false, true);
+    }
+
+    for (size_t i = 0; i < extension.size(); ++i) {
+      const int next = extension[i];
+      const bool seeding = initial_seed && i == 0;
+      if (!seeding && next <= current) continue;
+      const auto local = source + ".local.fa";
+      assemble_local(current, next, working, local, LocalAssemblyMode::Extension);
+      earlier.push_back(working);
+      const auto cut = source + ".end-contigs.fa";
+      const auto archive = source + ".cut-out.contigs.fa";
+      checkpoint("cut-out-walk-contigs-for-k" + number(next), {cut, cut + ".info", archive, archive + ".info"}, [&]() {
+        const auto saved = write_flanking_cut_out(working, cut, archive, kFlankingAnchorEndLength);
+        log("Cut out contig ends for k = " + number(next) + " (" + number(saved) + " full contigs saved)");
+      });
+      working = walk_contigs(current, next, cut, contig(next) + ".kwalk.extend.contigs.fa");
+      assemble_contig_graph(current, next, working, local, seeding);
+      current = next;
+      source = contig(current);
+      working = source + ".contigs.fa";
+    }
+    assemble_local(current, current, working, source + ".local.fa", LocalAssemblyMode::Extension);
+
+    start_flanking();
+    const auto &flanking = opt.flanking_k_list;
+    const int first = flanking.front();
+    const auto pool = contig(first) + ".last-assembly.contigs.fa";
+    log("Start pooled flanking at k = " + number(first) + " from extension k = " + number(current));
+    checkpoint("pool-main-contigs-for-k" + number(first), {pool, pool + ".info"}, [&]() {
+      const auto count = combine_flanking_assemblies(earlier, working, pool);
+      log("Pool " + number(count) + " full contigs from " + number(earlier.size() + 1) +
+          " assemblies for flanking k = " + number(first));
+    });
+    working = pool;
+    if (use_pooled_flanking_consensus()) {
+      working = walk_contigs(current, first, pool, contig(first) + ".pooled.kwalk.extend.contigs.fa", true);
+    }
+    assemble_contig_graph(current, first, working, "", true);
+    current = first;
+    for (size_t i = 1; i < flanking.size(); ++i) {
+      const int next = flanking[i];
+      source = contig(current);
+      working = source + ".contigs.fa";
+      const auto local = source + ".local.fa";
+      assemble_local(current, next, working, local);
+      if (current < 100 && use_streaming_flanking_consensus())
+        working = walk_contigs(current, next, working, contig(next) + ".kwalk.extend.contigs.fa");
+      assemble_contig_graph(current, next, working, local);
+      current = next;
+    }
+    source = contig(current);
+    assemble_local(current, current, source + ".contigs.fa", source + ".local.fa");
+    return current;
+  }
+
   int run_extension_and_flanking(int current, bool initial_seed) {
+    if (extension_mapper() == ConsensusMapper::LocalWalk && can_stream_flanking_consensus())
+      return run_walk_workflow(current, initial_seed);
     Args earlier_assemblies;
     auto source = contig(current);
     auto extension_input = source + ".contigs.fa";
@@ -2077,7 +2417,22 @@ class Driver {
           number(stats.bases_added) + " bases added");
     });
   }
+  Args final_sources(int k) const {
+    Args sources;
+    const auto &ks = assembly_phase == Phase::Extension ? opt.extension_k_list :
+                     assembly_phase == Phase::Flanking || opt.initial_k_list.empty() ?
+                     opt.flanking_k_list : opt.initial_k_list;
+    for (const auto &name : entries(contig_dir())) {
+      for (int assembled_k : ks) {
+        if (assembled_k <= k && name == "k" + number(assembled_k) + ".final.contigs.fa")
+          sources.push_back(contig_dir() + name);
+      }
+    }
+    sources.push_back(contig(k) + ".contigs.fa");
+    return sources;
+  }
   void merge_final(int k) {
+    auto sources = final_sources(k);
     checkpoint("final-contigs-k" + number(k), {final_path()}, [&]() {
       std::ofstream output(final_path() + ".tmp");
       std::vector<size_t> lengths;
@@ -2088,16 +2443,7 @@ class Driver {
           }
         });
       };
-      const auto &ks = assembly_phase == Phase::Extension ? opt.extension_k_list :
-                       assembly_phase == Phase::Flanking || opt.initial_k_list.empty() ?
-                       opt.flanking_k_list : opt.initial_k_list;
-      for (const auto &name : entries(contig_dir())) {
-        for (int assembled_k : ks) {
-          if (assembled_k <= k && name == "k" + number(assembled_k) + ".final.contigs.fa")
-            append(contig_dir() + name);
-        }
-      }
-      append(contig(k) + ".contigs.fa");
+      for (const auto &path : sources) append(path);
       output.close(); if (!output) throw Error("Cannot write final contigs");
       replace(final_path() + ".tmp", final_path());
       uint64_t total = 0, cumulative = 0, n50 = 0;
@@ -2106,6 +2452,74 @@ class Driver {
       for (auto length : lengths) { cumulative += length; if (cumulative >= (total + 1) / 2) { n50 = length; break; } }
       log(number(lengths.size()) + " contigs, total " + number(total) + " bp, N50 " + number(n50) + " bp");
     });
+    scaffold_final(k, sources);
+  }
+  void scaffold_final(int k, const Args &sources) {
+    if (opt.scaffold) {
+      auto inputs = sources;
+      std::string local;
+      if (opt.scaffold_extend_local || opt.scaffold_bridge_local) {
+        const auto prefix = contig(k);
+        const auto input = sources.back();
+        const auto stage = phase() + "read-local-assembly-k" + number(k) + "-to-k" + number(k);
+        local = prefix + ".local.fa";
+        // Only a local assembly made against this exact parent set can
+        // supply the ordinal IDs used by the local extension routine.
+        if (!visited.value(stage, false) || !exists(local)) {
+          local = prefix + ".scaffold.local.fa";
+          assemble_local(k, k, input, local, LocalAssemblyMode::Scaffold);
+        }
+      }
+      if (opt.scaffold_extend_local) {
+        const auto input = sources.back();
+        const auto extended = contig(k) + ".extended.contigs.fa";
+        checkpoint("final-contigs-scaffold-extend-v1-k" + number(k), {extended, extended + ".info"}, [&]() {
+          log("Append overlapping local contig ends to " + input + " for scaffolding");
+          run(executable, {"--native-extend-local", input, local, extended},
+              [&](const std::string &line) { log(line); });
+        });
+        inputs.back() = extended;
+      }
+      checkpoint("final-contigs-scaffold-v1-k" + number(k), {scaffold_path()}, [&]() {
+        log("Scaffold contigs using packed reads at k = " + Json(opt.scaffold_k_list).dump() +
+            ", depth filter " + opt.scaffold_depth);
+        run_scaffolder(inputs, local, scaffold_path(), false);
+      });
+    } else if (opt.continue_mode || opt.force_overwrite) {
+      remove_file(scaffold_path());
+    }
+  }
+  // A completed run can have had all its packed reads and graphs cleaned.
+  // Restore just the library and reuse the actual last phase, including
+  // assemblies that stopped before the end of their requested schedule.
+  bool resume_scaffolding() {
+    if (!scaffold_only) return false;
+    int k = 0;
+    Phase last = Phase::InitialAssembly;
+    const std::string marker = "final-contigs-k";
+    for (auto it = completed.cbegin(); it != completed.cend(); ++it) {
+      size_t pos = it.key().find(marker);
+      if (pos == std::string::npos || it.value() != true) continue;
+      k = integer(it.key().substr(pos + marker.size()));
+      if (it.key().find("flanking/") == 0) last = Phase::Flanking;
+      else if (it.key().find("extension/") == 0) last = Phase::Extension;
+      break;
+    }
+    if (!k) return false;
+    assembly_phase = last;
+    const auto sources = final_sources(k);
+    assembly_phase = Phase::InitialAssembly;
+    if (opt.scaffold && !exists(sources.back())) return false;
+    visited = completed;
+    if (opt.scaffold) {
+      log("Reuse completed contig assembly for scaffolding");
+      correct_reads();
+      merge_reads();
+      library();
+    }
+    assembly_phase = last;
+    scaffold_final(k, sources);
+    return true;
   }
   void cleanup_directory(const std::string &path) {
     if (!directory(path)) return;
@@ -2136,9 +2550,21 @@ class Driver {
   }
   int execute(int argc, char **argv) {
     setup(argc, argv);
-    if (opt.continue_mode && exists(opt.out_dir + "/done") && exists(final_path())) {
+    if (opt.continue_mode && finished()) {
       log("Assembly already completed: " + final_path()); return 0;
     }
+    if (!resume_scaffolding()) assemble_workflow();
+    if (!opt.keep_tmp_files) {
+      if (absolute(opt.temp_dir) == absolute(opt.out_dir + "/tmp")) cleanup_directory(opt.temp_dir);
+      else remove_tree(opt.temp_dir);
+    }
+    atomic_text(opt.out_dir + "/done", "");
+    log("ALL DONE. Time elapsed: " + number(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) + " seconds");
+    if (opt.test_mode && !opt.keep_tmp_files) remove_tree(opt.out_dir);
+    return 0;
+  }
+ private:
+  void assemble_workflow() {
     correct_reads(); merge_reads(); library();
     if (opt.legacy_k_list) log("Shared k list (legacy): " + Json(opt.k_list).dump());
     if (opt.initial_k_list.size() == 1) log("Initial assembly k: " + number(opt.initial_k_list.front()));
@@ -2156,16 +2582,21 @@ class Driver {
     if (opt.extension_consensus && !opt.no_local && !opt.extension_k_list.empty()) {
       if (opt.extension_consensus_mapper == "endmap")
         log("Add Endmap consensus using " + opt.endmap_consensus_input + " input to refsort");
-      else if (extension_mapper() == ConsensusMapper::Local)
+      else if (extension_mapper() == ConsensusMapper::LocalWalk)
+        log("Add local k-mer walks to extension graph backbones");
+      else if (extension_mapper() == ConsensusMapper::LocalConsensus)
         log("Add consensus from locally recruited reads to extension graphs");
       else
         log("Add Minimap2 consensus to extension graphs");
     }
-    const auto streamed_mapper = extension_mapper() == ConsensusMapper::Local ? "local recruitment" : "Endmap";
+    const auto streamed_extension = extension_mapper() == ConsensusMapper::LocalWalk ? "local k-mer walks" :
+        extension_mapper() == ConsensusMapper::LocalConsensus ? "local recruitment consensus" : "Endmap consensus";
     if (use_pooled_flanking_consensus())
-      log(std::string("Add ") + streamed_mapper + " consensus before the first pooled flanking graph");
+      log(std::string("Add ") + streamed_extension + " before the first pooled flanking graph");
     if (use_streaming_flanking_consensus())
-      log(std::string("Add ") + streamed_mapper + " consensus after flanking assemblies below k100");
+      log(std::string("Add ") + streamed_extension + " after " +
+          (extension_mapper() == ConsensusMapper::LocalWalk ? "local assembly at " : "flanking assemblies at ") +
+          "flanking k values below 100");
     if (opt.flanking_consensus_only) {
       if (opt.local_extension)
         log("Skip iterative read edges through flanking k = 100");
@@ -2252,14 +2683,6 @@ class Driver {
       }
       merge_final(current);
     } catch (const EarlyTerminate &early) { merge_final(early.k); }
-    if (!opt.keep_tmp_files) {
-      if (absolute(opt.temp_dir) == absolute(opt.out_dir + "/tmp")) cleanup_directory(opt.temp_dir);
-      else remove_tree(opt.temp_dir);
-    }
-    atomic_text(opt.out_dir + "/done", "");
-    log("ALL DONE. Time elapsed: " + number(std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count()) + " seconds");
-    if (opt.test_mode && !opt.keep_tmp_files) remove_tree(opt.out_dir);
-    return 0;
   }
 };
 }  // namespace

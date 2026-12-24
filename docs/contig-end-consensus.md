@@ -1,13 +1,13 @@
-# Contig-End Mapping and Consensus
+# Contig-End Mapping, Graph Walks, and Consensus
 
 The native workflow handles mapping, consensus, and checkpoints in C++.
-New paired-read runs use local read recruitment and streamed consensus
+New paired-read runs use local read recruitment and k-mer graph walks
 alongside streaming local assembly in the extension graphs. Recruitment uses
 the packed paired-read FLASH exports. The first flanking graph uses the pooled
 initial and extension contigs. With `--pooled-flanking-consensus`, Klong extracts
-ends from that pool and adds their consensus extensions to the first graph.
+ends from that pool and extends the backbone before building the first graph.
 This option is off by default. Flanking assemblies below k100
-generate consensus for the next graph when there is a following round.
+can extend the next graph's backbone when there is a following round.
 Use `--no-endmap-flanking-consensus`
 to skip these later flanking rounds or `--no-extension-consensus` to run
 extension with streaming local assembly and SdBG alone.
@@ -37,24 +37,58 @@ bases and maps bounded read batches in parallel. `--targets FILE` writes the
 dictionary of mapped reference names and lengths separately from the SAM so
 the extension workflow can hand a compact dictionary to samtools.
 
-## Consensus from local read recruitment
+## Local recruitment and consensus
 
-The default `--extension-consensus-mapper local` recruits from the packed
-FLASH read library with the local assembly mapper. Placements need an outward,
-one-sided overlap and can contribute votes directly to the existing consensus
-caller. Candidate partitions emit records in reference order, so this mode
-can pipe them directly to consensus. It uses the local mapper's 31-base seeds,
-minimum clipped overlap of 75 bases, and similarity threshold of 0.8.
+The default `--extension-consensus-mapper local-consensus` sends grouped
+alignments to the positional consensus caller. The local assembly mapper
+recruits from the packed FLASH read library using 31-base seeds, a minimum
+clipped overlap of 75 bases, and a similarity threshold of 0.8. Each placement
+must overhang one eligible side of the reference.
+
+The initial assembly's consensus tails are attached to the full initial
+contigs in `kN.consensus.extend.contigs.fa`. This file supplies the
+first local assembly and the ends for the first extension graph. Later
+rounds normally supply their consensus extensions separately to the graph
+builder. With [`--scaffold-before-k 101`](native-executable.md#consensus-on-intermediate-scaffolds),
+the k81 scaffolds receive outward consensus at their free ends. The extended
+scaffolds supply the k101 graph together with their iterative edges.
+The first flanking pool uses the original initial SdBG contigs and the
+contigs from the extension graphs.
+
+Select `--extension-consensus-mapper local` to use the same recruiter with
+k-mer walks. Continued runs use their saved mapper unless explicitly changed.
+
+A separate directed k-mer graph is built from the recruited read tails at
+each end, starting at k23. Each traversed edge needs support from at least
+two distinct reads. The first edge must cross the aligned contig boundary.
+The walk tries a larger k at a fork and a smaller k at a dead end, in steps
+of four within k15–k31. It stops before an unresolved fork or repeat and
+limits the extension to the length covered by at least two read overhangs.
+Klong appends accepted walks to the input contigs or cut-out ends, preserving
+their original sequence and multiplicity. Read-local assembly writes a
+separate FASTA. The main contigs supply the next cut-out or walk and the
+next SdBG's `--contig` input. The SdBG reads the local candidates through
+`--local_contig`. The first flanking pool uses only the main contigs.
+The adaptive k rule follows the local graph
+walks described for [MetaHipMer2](https://www.osti.gov/servlets/purl/1896672#page=4).
+
+The walker works directly from packed reads. Reference ends and accepted
+extensions are stored in `local-walk/ends.fa` and `local-walk/walks.tsv` under
+the target k's scratch directory. The first walk uses `initial-local-walk/`.
+Use `--keep-tmp-files` to retain those scratch files. The intermediate
+contig directory stores the raw SdBG results as `kN.contigs.fa`, the result
+after a walk as `kN.kwalk.extend.contigs.fa`, and local candidates as
+`kN.local.fa`.
 
 Recruitment retains up to three reads per end and overlap length. Use
 `--recruit-max-reads-per-end 3` to additionally cap the total at three per
 end, preferring longer overlaps. The default value of zero applies the
-per-position limit alone. This option selects the source of consensus reads
-for extension and qualifying flanking rounds.
+per-overlap limit alone. These options apply to both local recruitment modes.
 
 Use `--recruit-keep-all` to remove the per-overlap-length limit. With
 `--recruit-max-reads-per-end 0`, all qualifying outward placements contribute
-to consensus. Excess buffered placements spill to disk by contig partition.
+to the selected extension method. Excess buffered placements spill to disk by
+contig partition.
 
 ## Minimap2 contig-end mapping
 

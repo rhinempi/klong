@@ -40,6 +40,7 @@ struct LocalAsmOption {
   uint32_t min_mapping_len{75};
   bool extend_ends{false};
   bool recruit_sam{false};
+  bool recruit_walk{false};
   bool recruit_keep_all{false};
   uint32_t max_reads_per_end{0};
 

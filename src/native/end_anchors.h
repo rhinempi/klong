@@ -12,6 +12,15 @@ void write_outward_consensus(const std::string &source, const std::string &outpu
                              size_t end_length);
 void write_local_extension_ends(const std::string &source, const std::string &output,
                                 size_t end_length);
+void write_walk_reference(const std::string &source, const std::string &output,
+                          size_t end_length);
+void apply_end_walks(const std::string &source, const std::string &walks,
+                     const std::string &output, size_t end_length);
+struct EndExtensionStats {
+  size_t extended{0}, bases_added{0};
+};
+EndExtensionStats apply_end_consensus(const std::string &source, const std::string &consensus,
+                                     const std::string &output, size_t end_length);
 size_t write_flanking_cut_out(const std::string &source, const std::string &backbone,
                              const std::string &archive, size_t end_length);
 size_t combine_flanking_assemblies(const std::vector<std::string> &earlier, const std::string &latest,

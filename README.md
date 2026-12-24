@@ -5,13 +5,14 @@ It uses MEGAHIT's succinct de Bruijn graph (SdBG) assembly core and iterative
 edge extraction, with GGCAT for initial read counting and compaction. Klong runs
 initial assembly, extension, and flanking. Each preset uses one k-mer size for
 initial assembly. Custom initial schedules can use multiple sizes with edge
-reduction. Each extension round uses streaming local assembly to extend contig
-ends before building and assembling an SdBG. With paired-read FLASH exports,
-the graph also receives outward consensus extensions from locally recruited
-reads. Use `--pooled-flanking-consensus` to add consensus from the pooled
-contig ends to the first flanking graph.
-Consensus from flanking assemblies below k100 also contributes
-to subsequent flanking graphs. Klong includes
+reduction. With paired-read FLASH exports, the default end extension method
+uses MEGAHIT-derived local recruitment and positional consensus. Klong joins
+the initial consensus tails to the contigs before local assembly. Later
+rounds supply consensus separately to the SdBG. The first flanking graph
+uses the pooled main contigs from initial assembly and each extension round.
+Use `--pooled-flanking-consensus` to
+extend the pooled contig ends before the first flanking graph. The selected
+extension method also applies after flanking assemblies below k100. Klong includes
 optimizations for edge deduplication and graph cleaning.
 
 [Native workflow and options](docs/native-executable.md) ·
@@ -76,8 +77,28 @@ klong -r reads.fq.gz -o out-single
 klong --continue -o out
 ```
 
-The assembly is written to `final.contigs.fa` in the output directory, which
-defaults to `./klong_out`.
+New runs write `final.contigs.fa` and `final.scaffolds.fa` in the output
+directory (default `./klong_out`). Both exports use a minimum length of
+500 nt. Change it with `--min-contig-len N`.
+
+After contigging, Klong uses individual reads and paired reads to join
+unambiguous contig ends. Scaffolding leaves the contig FASTA intact.
+Use `--no-scaffold` for a contig-only run or `--scaffold-k-list 47,31`
+to change the default 95,47,31 seed lengths. New runs use
+`--scaffold-depth mhm2` and `--scaffold-bridge-local` by default. Klong
+estimates read depth each round and uses matching local assembly sequences
+to resolve gaps supported by paired reads. The original contigs remain the
+mapping targets. Use `--no-scaffold-bridge-local` to skip local evidence or
+`--scaffold-depth multiplicity` to use graph multiplicity. The optional
+`--scaffold-extend-local` mode extends the mapping targets before
+scaffolding and disables local bridging. See the
+[scaffolding details](docs/native-executable.md#scaffolding) for the join
+criteria and memory usage.
+For the experimental k81 to k101 transition, add `--scaffold-before-k 101`
+to preset 1 or 2. Klong builds intermediate scaffolds, extends their ends
+by consensus and uses the resulting FASTA for the k101 graph. See
+[consensus on intermediate scaffolds](docs/native-executable.md#consensus-on-intermediate-scaffolds).
+
 Use `klong --help` for option details. Use `--keep-tmp-files` to retain
 the intermediate graphs, mappings, and consensus files for inspection.
 
@@ -89,12 +110,13 @@ the intermediate graphs, mappings, and consensus files for inspection.
   enable it with default parameters `-K 17 5000000`.
 - Paired FASTQ libraries are merged with bundled FLASH by default. Both
   the merged reads and the unmerged mates feed the binary library and
-  consensus mapping. Use `--no-merge-pairs` for paired FASTA.
-- Local recruitment streams grouped alignments to consensus during
-  extension and flanking, retaining up to three reads per end and overlap
-  length. Use `--extension-consensus-mapper endmap` for Endmap, or
+  contig-end recruitment. Local assembly can use the pairing of unmerged
+  mates. Use `--no-merge-pairs` for paired FASTA.
+- Local recruitment retains up to three reads per end and overlap length.
+  Use `--extension-consensus-mapper local` for k-mer walks or
+  `--extension-consensus-mapper endmap` for Endmap. Use
   `--endmap-consensus-input bam` in a fresh run for reusable Endmap alignments.
-  Use `--no-endmap-flanking-consensus` to skip consensus after low-k flanking assemblies,
+  Use `--no-endmap-flanking-consensus` to skip read-based end extension after low-k flanking assemblies,
   or `--no-extension-consensus` for extension with streaming local assembly and SdBG alone.
 - Core utilities are available as subcommands, including `klong minimap2`,
   `klong flash`, and `klong contig2fastg`. Edge reports are opt-in through

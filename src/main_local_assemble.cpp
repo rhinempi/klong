@@ -51,10 +51,12 @@ LocalAsmOption ParseLocalAsmOptions(int argc, char *argv[]) {
                  "output only outward extensions of the contig ends");
   desc.AddOption("recruit_sam", "", opt.recruit_sam,
                  "write recruited outward alignments in reference order to stdout; -o sets the spill prefix");
+  desc.AddOption("recruit_walk", "", opt.recruit_walk,
+                 "walk recruited read graphs and write reference, left extension, right extension as TSV");
   desc.AddOption("recruit_keep_all", "", opt.recruit_keep_all,
                  "retain all eligible placements before applying any per-end limit");
   desc.AddOption("max_reads_per_end", "", opt.max_reads_per_end,
-                 "cap recruited consensus reads per end; 0 disables the per-end cap");
+                 "cap recruited reads per end; 0 disables the per-end cap");
   desc.AddOption("num_threads", "t", opt.num_threads, "");
   desc.AddOption("output_file", "o", opt.output_file, "");
 
@@ -69,8 +71,11 @@ LocalAsmOption ParseLocalAsmOptions(int argc, char *argv[]) {
     if (opt.output_file == "") {
       throw std::logic_error("no output file!");
     }
-    if (opt.recruit_keep_all && !opt.recruit_sam) {
-      throw std::logic_error("--recruit_keep_all requires --recruit_sam");
+    if (opt.recruit_sam && opt.recruit_walk) {
+      throw std::logic_error("Choose one of --recruit_sam or --recruit_walk");
+    }
+    if (opt.recruit_keep_all && !opt.recruit_sam && !opt.recruit_walk) {
+      throw std::logic_error("--recruit_keep_all requires --recruit_sam or --recruit_walk");
     }
     if (opt.num_threads == 0) {
       opt.num_threads = omp_get_max_threads();
